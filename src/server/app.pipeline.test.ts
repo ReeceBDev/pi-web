@@ -240,7 +240,7 @@ async function writeStatusStub(dir: string): Promise<string> {
     "  console.log(JSON.stringify({ ok: false, reason: 'RUN_STATUS_FAILED', detail: 'temporal unavailable' }));",
     "  process.exit(1);",
     "} else {",
-    "  console.log(JSON.stringify({ ok: true, runId: run, phase: 'AWAITING_SKETCH_APPROVAL', status: 'blocked', card: { questionId: 'sketch-approval', revision: 1 } }));",
+    "  console.log(JSON.stringify({ ok: true, runId: run, executionRunId: '01a209e1-7a9e-7dbf-ac47-bc771c091a27', phase: 'AWAITING_SKETCH_APPROVAL', status: 'blocked', card: { questionId: 'sketch-approval', revision: 1, stage: 'sketches', targetExecutionId: '01a209e1-7a9e-7dbf-ac47-bc771c091a27', artifactSha256: '68c88b405677656b530ce25103bdb0f8dcb5745d99caff752878a2fa2a8b5985' } }));",
     "}",
   ].join("\n"), "utf8");
   return stub;
@@ -315,7 +315,7 @@ describe("buildApp pipeline status/decision routes", () => {
     expect(response.json()).toMatchObject({ ok: true, receipt: { accepted: true, decision: "approve" } });
     const argvOut = process.env["STUB_ARGV_OUT"];
     if (argvOut === undefined) throw new Error("stub argv output path not configured");
-    expect(JSON.parse(await readFile(argvOut, "utf8"))).toEqual(["--run", "run-42", "--decision", "approve", "--actor", "rbowen"]);
+    expect(JSON.parse(await readFile(argvOut, "utf8"))).toEqual(["--run", "run-42", "--decision", "approve", "--actor", "rbowen", "--card", JSON.stringify({ rootExecutionId: "01a209e1-7a9e-7dbf-ac47-bc771c091a27", targetExecutionId: "01a209e1-7a9e-7dbf-ac47-bc771c091a27", stage: "sketches", questionId: "sketch-approval", revision: 1, artifactSha256: "68c88b405677656b530ce25103bdb0f8dcb5745d99caff752878a2fa2a8b5985" })]);
   });
 
   it("POST decision maps no-open-card to a typed failure", async () => {
@@ -323,7 +323,7 @@ describe("buildApp pipeline status/decision routes", () => {
     stubCommands();
     const response = await appTestContext.app.inject({ method: "POST", url: "/api/pipeline-runs/run-42/decision", payload: { decision: "revise", actor: "rbowen-delegated" } });
     expect(response.statusCode).toBe(200);
-    expect(response.json()).toEqual({ ok: false, reason: "no-open-card", detail: "" });
+    expect(response.json()).toEqual({ ok: false, reason: "review_required", detail: "no open decision card to review on this run" });
   });
 
   it("POST decision rejects an invalid body without spawning", async () => {

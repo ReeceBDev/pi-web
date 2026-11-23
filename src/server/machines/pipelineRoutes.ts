@@ -79,8 +79,38 @@ export class ChildPipelineCommandClient implements PipelineStatusDelegate, Pipel
       parsed["ok"] === true ? { ok: true as const, view: parsed } : undefined);
   }
   async decide(runId: string, decision: "approve" | "revise", actor: string): Promise<PipelineDecisionResult> {
-    const receipt = parsedReceiptIsObject(await this.collectCli(this.spawnCli(this.decideScript, ["--run", runId, "--decision", decision, "--actor", actor])));
+    const binding = await this.openCardBinding(runId);
+    if (binding === undefined) return { ok: false, reason: "review_required", detail: "no open decision card to review on this run" };
+    const receipt = parsedReceiptIsObject(await this.collectCli(this.spawnCli(this.decideScript, ["--run", runId, "--decision", decision, "--actor", actor, "--card", JSON.stringify(binding)])));
     return this.toResult(receipt.collected, () => (receipt.value === undefined ? undefined : { ok: true as const, receipt: receipt.value }));
+  }
+
+  /** The decide CLI refuses a decision without the reviewed card's identity
+   * (--card; review-required otherwise). The browser only knows the run id,
+   * so the open card is read from the status view and bound here — same
+   * contract as the lineage-A gateway's client-supplied binding.
+   * rootExecutionId is the view's executionRunId; approve-run's parseCard
+   * validates every field again. */
+  private async openCardBinding(runId: string): Promise<Record<string, unknown> | undefined> {
+    const status = await this.status(runId);
+    if (!status.ok) return undefined;
+    const card = status.view["card"];
+    const rootExecutionId = status.view["executionRunId"];
+    if (!isRecord(card) || typeof rootExecutionId !== "string") return undefined;
+    const binding: Record<string, unknown> = {
+      rootExecutionId,
+      targetExecutionId: card["targetExecutionId"],
+      stage: card["stage"],
+      questionId: card["questionId"],
+      revision: card["revision"],
+      artifactSha256: card["artifactSha256"],
+    };
+    const valid = typeof binding["targetExecutionId"] === "string"
+      && (binding["stage"] === "sketches" || binding["stage"] === "modules")
+      && typeof binding["questionId"] === "string" && binding["questionId"] !== ""
+      && typeof binding["revision"] === "number" && Number.isSafeInteger(binding["revision"]) && binding["revision"] >= 1
+      && typeof binding["artifactSha256"] === "string";
+    return valid ? binding : undefined;
   }
 
   private spawnCli(script: string, args: string[]): ChildProcess {
