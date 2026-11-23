@@ -1,5 +1,6 @@
 import type { ChildProcess } from "node:child_process";
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { existsSync, statSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -13,8 +14,9 @@ import type { FastifyInstance } from "fastify";
  * the unit supervisor — so the browser never needs a route to the pipeline
  * CLI, Temporal, or the artifact store.
  *
- * Wire contract (pipeline/docs/ALIGNMENT-CONTRACT.md, "The wire"):
- * node <script> --repo <abs repo> --goal-file <tmpfile> [--sketch <abs path>]... --actor rbowen
+ * Wire contract (pipeline/docs/ALIGNMENT-CONTRACT.md, "The wire"; the pinned
+ * release start-run CLI requires the submission id):
+ * node <script> --request-id <lowercase-uuid> --repo <abs repo> --goal-file <tmpfile> [--sketch <abs path>]... --actor rbowen
  * stdout's last line is one JSON object: {ok:true, projectRunId} (exit 0) or
  * {ok:false, reason, detail} (exit nonzero).
  */
@@ -25,7 +27,16 @@ export const DEFAULT_PIPELINE_DECIDE_SCRIPT = "/home/rbowen/pi/pipeline/dist/scr
 const PIPELINE_ACTOR = "rbowen";
 const RUN_ID_RE = /^[A-Za-z0-9._:-]+$/;
 
+/** Submission identity the pinned release start-run CLI enforces
+ * (--request-id must be a lowercase UUID; BAD_ARGS otherwise). Mirrors the
+ * CLI's SUBMISSION_ID_RE. */
+const REQUEST_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
 export interface PipelineRunRequest {
+  /** Lowercase-UUID submission identity. Generated server-side when the
+   * caller does not supply one, so every spawned CLI always carries a valid
+   * --request-id. */
+  requestId?: string;
   repoPath: string;
   goal: string;
   sketches?: string[];
@@ -131,6 +142,7 @@ export class ChildPipelineRunClient implements PipelineRunDelegate {
       await writeFile(goalFile, request.goal, "utf8");
       const args = [
         this.scriptPath,
+        "--request-id", request.requestId ?? randomUUID(),
         "--repo", request.repoPath,
         "--goal-file", goalFile,
         ...(request.sketches ?? []).flatMap((sketch) => ["--sketch", sketch]),
@@ -220,7 +232,13 @@ function parseRunBody(value: unknown): PipelineRunRequest | undefined {
   if (typeof value["repoPath"] !== "string" || typeof value["goal"] !== "string") return undefined;
   const sketches = value["sketches"];
   if (sketches !== undefined && !isStringArray(sketches)) return undefined;
-  return { repoPath: value["repoPath"], goal: value["goal"], ...(sketches === undefined ? {} : { sketches }) };
+  const requestId = typeof value["requestId"] === "string" && REQUEST_ID_RE.test(value["requestId"]) ? value["requestId"] : undefined;
+  return {
+    ...(requestId === undefined ? {} : { requestId }),
+    repoPath: value["repoPath"],
+    goal: value["goal"],
+    ...(sketches === undefined ? {} : { sketches }),
+  };
 }
 
 function isStringArray(value: unknown): value is string[] {

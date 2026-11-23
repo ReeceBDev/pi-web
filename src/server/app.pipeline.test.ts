@@ -28,6 +28,23 @@ async function writeStubScript(dir: string): Promise<string> {
   return stub;
 }
 
+/** Type-guard form of the stub argv read (lint: no type assertions). */
+function isStubOutput(value: unknown): value is { argv: unknown } {
+  return typeof value === "object" && value !== null && !Array.isArray(value) && "argv" in value;
+}
+
+function stubArgv(recorded: unknown): string[] {
+  if (!isStubOutput(recorded)) throw new Error("stub output is not an object with argv");
+  const raw = recorded.argv;
+  if (!Array.isArray(raw)) throw new Error("stub argv is not an array");
+  const argv: string[] = [];
+  for (const entry of raw) {
+    if (typeof entry !== "string") throw new Error("stub argv has a non-string entry");
+    argv.push(entry);
+  }
+  return argv;
+}
+
 describe("buildApp pipeline run route", () => {
   let workDir: string;
   let stubPath: string;
@@ -60,9 +77,63 @@ describe("buildApp pipeline run route", () => {
     if (argvOut === undefined) throw new Error("stub argv output path not configured");
     const recorded: unknown = JSON.parse(await readFile(argvOut, "utf8"));
     expect(recorded).toMatchObject({
-      argv: ["--repo", workDir, "--goal-file", expect.stringMatching(/goal\.txt$/), "--sketch", join(workDir, "sketch.png"), "--actor", "rbowen"],
+      argv: ["--request-id", expect.stringMatching(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/), "--repo", workDir, "--goal-file", expect.stringMatching(/goal\.txt$/), "--sketch", join(workDir, "sketch.png"), "--actor", "rbowen"],
       goal: "Ship the flinger fix",
     });
+  });
+
+  it("always sends --request-id as a lowercase UUID (release CLI contract)", async () => {
+    appTestContext.pipelineRunner = new ChildPipelineRunClient({ scriptPath: stubPath });
+
+    const response = await appTestContext.app.inject({
+      method: "POST",
+      url: "/api/pipeline-runs",
+      payload: { repoPath: workDir, goal: "Ship the flinger fix" },
+    });
+
+    expect(response.statusCode).toBe(200);
+    const argvOut = process.env["STUB_ARGV_OUT"];
+    if (argvOut === undefined) throw new Error("stub argv output path not configured");
+    const recorded: unknown = JSON.parse(await readFile(argvOut, "utf8"));
+    const argv = stubArgv(recorded);
+    const flagIndex = argv.indexOf("--request-id");
+    expect(flagIndex).toBeGreaterThanOrEqual(0);
+    expect(argv[flagIndex + 1]).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
+  });
+
+  it("threads a caller-supplied lowercase-UUID requestId through to the CLI", async () => {
+    appTestContext.pipelineRunner = new ChildPipelineRunClient({ scriptPath: stubPath });
+    const requestId = "0123abcd-0000-4000-8000-c0ffee000000";
+
+    const response = await appTestContext.app.inject({
+      method: "POST",
+      url: "/api/pipeline-runs",
+      payload: { requestId, repoPath: workDir, goal: "Ship the flinger fix" },
+    });
+
+    expect(response.statusCode).toBe(200);
+    const argvOut = process.env["STUB_ARGV_OUT"];
+    if (argvOut === undefined) throw new Error("stub argv output path not configured");
+    const recorded: unknown = JSON.parse(await readFile(argvOut, "utf8"));
+    const argv = stubArgv(recorded);
+    expect(argv[argv.indexOf("--request-id") + 1]).toBe(requestId);
+  });
+
+  it("drops a malformed caller requestId and generates a valid one instead", async () => {
+    appTestContext.pipelineRunner = new ChildPipelineRunClient({ scriptPath: stubPath });
+
+    const response = await appTestContext.app.inject({
+      method: "POST",
+      url: "/api/pipeline-runs",
+      payload: { requestId: "NOT-A-UUID", repoPath: workDir, goal: "Ship the flinger fix" },
+    });
+
+    expect(response.statusCode).toBe(200);
+    const argvOut = process.env["STUB_ARGV_OUT"];
+    if (argvOut === undefined) throw new Error("stub argv output path not configured");
+    const recorded: unknown = JSON.parse(await readFile(argvOut, "utf8"));
+    const argv = stubArgv(recorded);
+    expect(argv[argv.indexOf("--request-id") + 1]).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
   });
 
   it("extracts existing server-side paths from the goal text as sketch context", async () => {
