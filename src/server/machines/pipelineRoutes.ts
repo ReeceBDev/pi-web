@@ -1,5 +1,5 @@
 import type { ChildProcess } from "node:child_process";
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync, statSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
@@ -14,9 +14,17 @@ import type { FastifyInstance } from "fastify";
  * the unit supervisor — so the browser never needs a route to the pipeline
  * CLI, Temporal, or the artifact store.
  *
+ * Repos are identified by their GIT ORIGIN, never by a host path: the run may
+ * execute inside the containerised pipeline stack, which clones from the
+ * origin and holds no host paths (architecture law: the wire carries what a
+ * container can consume). The browser still speaks workspaces — the POST body
+ * keeps {repoPath, goal, sketches?} — and this server resolves the picked
+ * workspace's `git remote get-url origin` before spawning, failing typed when
+ * the workspace has no clonable origin.
+ *
  * Wire contract (pipeline/docs/ALIGNMENT-CONTRACT.md, "The wire"; the pinned
  * release start-run CLI requires the submission id):
- * node <script> --request-id <lowercase-uuid> --repo <abs repo> --goal-file <tmpfile> [--sketch <abs path>]... --actor rbowen
+ * node <script> --request-id <lowercase-uuid> --origin <git origin URL> --goal-file <tmpfile> [--sketch <abs path>]... --actor rbowen
  * stdout's last line is one JSON object: {ok:true, projectRunId} (exit 0) or
  * {ok:false, reason, detail} (exit nonzero).
  */
@@ -36,6 +44,19 @@ export interface PipelineRunRequest {
   /** Lowercase-UUID submission identity. Generated server-side when the
    * caller does not supply one, so every spawned CLI always carries a valid
    * --request-id. */
+  requestId?: string;
+  /** Git origin URL identifying the repository (the run's clone source).
+   * Resolved from the picked workspace by the route; a host path never
+   * crosses this boundary. */
+  repoOrigin: string;
+  goal: string;
+  sketches?: string[];
+}
+
+/** The HTTP wire shape the browser sends (POST /api/pipeline-runs). The
+ * browser still speaks workspaces: repoPath is the picked workspace, and the
+ * route resolves its git origin before anything downstream sees the run. */
+export interface PipelineRunBody {
   requestId?: string;
   repoPath: string;
   goal: string;
@@ -173,7 +194,7 @@ export class ChildPipelineRunClient implements PipelineRunDelegate {
       const args = [
         this.scriptPath,
         "--request-id", request.requestId ?? randomUUID(),
-        "--repo", request.repoPath,
+        "--origin", request.repoOrigin,
         "--goal-file", goalFile,
         ...(request.sketches ?? []).flatMap((sketch) => ["--sketch", sketch]),
         "--actor", PIPELINE_ACTOR,
@@ -212,21 +233,84 @@ export class ChildPipelineRunClient implements PipelineRunDelegate {
   }
 }
 
+/** Origin resolution seam: the route maps the picked workspace path to the
+ * repository's git origin. Default reads `git remote get-url origin`; tests
+ * inject fakes. A typed failure (no_git_origin / origin_invalid) becomes a
+ * 400 — the run never spawns without a clonable origin. */
+export type RepoOriginResolver = (repoPath: string) => Promise<{ ok: true; origin: string } | { ok: false; reason: "no_git_origin" | "origin_invalid"; detail: string }>;
+
+/** The default resolver: `git -C <workspace> remote get-url origin`. A
+ * workspace without an origin remote, or whose origin resolves to a local
+ * path (git remotes may point at directories — a host path by another name,
+ * useless to the containerised stack), fails typed. */
+export const gitRemoteOrigin: RepoOriginResolver = async (repoPath) => {
+  let url: string;
+  try {
+    url = (await execFileAsync("git", ["-C", repoPath, "remote", "get-url", "origin"])).trim();
+  } catch (error) {
+    const message = error instanceof Error ? error.message : JSON.stringify(error);
+    return { ok: false, reason: "no_git_origin", detail: `workspace has no git origin to clone from: ${tail(message)}` };
+  }
+  if (!isValidRepoOrigin(url)) return { ok: false, reason: "origin_invalid", detail: `git origin is not a network URL: ${url}` };
+  return { ok: true, origin: url };
+};
+
+/** Origin shape law (shared with the pipeline side via the alignment
+ * contract): a clonable git URL (https/ssh/git scp-syntax), or a bare
+ * repository NAME that the cloning environment's git config resolves
+ * (url.insteadOf). Host-path forms — leading "/", "~", dot segments,
+ * file:// — are rejected: the pipeline stack clones from origins, and a
+ * container holds no host paths. */
+export function isValidRepoOrigin(value: string): boolean {
+  if (value === "" || /\s/.test(value)) return false;
+  if (/^(?:\/|~\/|\.\.?\/)/.test(value)) return false;
+  if (/^file:\/\//i.test(value)) return false;
+  if (/^(?:https?|ssh|git|ftps?):\/\/\S+$/i.test(value)) return true;
+  if (/^git@[^\s:]+:\S+$/.test(value)) return true;
+  return /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(value);
+}
+
+/** git env for resolving a workspace's repo: the inherited env minus the
+ * per-invocation repo override variables. A server process can legitimately
+ * inherit GIT_DIR & friends (deploy script wrappers set them), and `git -C
+ * <workspace>` must resolve the WORKSPACE's repo, not whichever repo the
+ * wrapper pointed at. Global config (identity, url.insteadOf rewrites) is
+ * kept — origin resolution must match what this user's git does. */
+export function gitEnvWithoutRepoOverrides(): NodeJS.ProcessEnv {
+  const repoOverrides = new Set(["GIT_DIR", "GIT_INDEX_FILE", "GIT_WORK_TREE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES"]);
+  return Object.fromEntries(Object.entries(process.env).filter(([key]) => !repoOverrides.has(key)));
+}
+
+const execFileAsync = (command: string, args: string[]): Promise<string> =>
+  new Promise((resolve, reject) => {
+    execFile(command, args, { encoding: "utf8", env: gitEnvWithoutRepoOverrides() }, (error, stdout) => {
+      if (error !== null) {
+        reject(new Error(error.message !== "" ? error.message : `${command} ${args.join(" ")} failed`));
+        return;
+      }
+      resolve(stdout);
+    });
+  });
+
 /** Register the pipeline run routes. Machine-local by construction: they are
  * plain app routes, never exposed through the /api/machines/:id proxy. */
 export function registerPipelineRoutes(
   app: FastifyInstance,
   runner: PipelineRunDelegate = new ChildPipelineRunClient(),
   commands: PipelineStatusDelegate & PipelineDecisionDelegate = new ChildPipelineCommandClient(),
+  options: { resolveRepoOrigin?: RepoOriginResolver } = {},
 ): void {
+  const resolveRepoOrigin = options.resolveRepoOrigin ?? gitRemoteOrigin;
   app.post("/api/pipeline-runs", async (request, reply) => {
     const body = parseRunBody(request.body);
     if (body === undefined) return reply.code(400).send({ ok: false, reason: "invalid_input", detail: "body must be {repoPath, goal, sketches?}" });
     const invalid = validate(body);
     if (invalid !== undefined) return reply.code(400).send({ ok: false, reason: "invalid_input", detail: invalid });
+    const origin = await resolveRepoOrigin(body.repoPath);
+    if (!origin.ok) return reply.code(400).send({ ok: false, reason: origin.reason, detail: origin.detail });
     const sketches = [...(body.sketches ?? []), ...sketchesFromGoal(body.goal)];
     try {
-      return await reply.code(200).send(await runner.run({ ...body, sketches }));
+      return await reply.code(200).send(await runner.run({ ...(body.requestId === undefined ? {} : { requestId: body.requestId }), repoOrigin: origin.origin, goal: body.goal, sketches }));
     } catch (error) {
       return reply.code(200).send({ ok: false, reason: "cli_spawn_failed", detail: error instanceof Error ? error.message : String(error) });
     }
@@ -257,7 +341,7 @@ export function registerPipelineRoutes(
   });
 }
 
-function parseRunBody(value: unknown): PipelineRunRequest | undefined {
+function parseRunBody(value: unknown): PipelineRunBody | undefined {
   if (!isRecord(value)) return undefined;
   if (typeof value["repoPath"] !== "string" || typeof value["goal"] !== "string") return undefined;
   const sketches = value["sketches"];
@@ -275,7 +359,7 @@ function isStringArray(value: unknown): value is string[] {
   return Array.isArray(value) && value.every((entry) => typeof entry === "string");
 }
 
-function validate(body: PipelineRunRequest): string | undefined {
+function validate(body: PipelineRunBody): string | undefined {
   if (!isAbsolute(body.repoPath)) return "repoPath must be an absolute path";
   if (!existsSync(body.repoPath) || !statSync(body.repoPath).isDirectory()) return `repoPath does not exist: ${body.repoPath}`;
   if (body.goal.trim() === "") return "goal must be a non-empty string";

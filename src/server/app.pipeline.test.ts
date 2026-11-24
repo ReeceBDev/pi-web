@@ -1,11 +1,29 @@
+import { execFileSync } from "node:child_process";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { appTestContext, registerAppTestHooks } from "./app.testSupport.js";
-import { ChildPipelineCommandClient, ChildPipelineRunClient } from "./machines/pipelineRoutes.js";
+import { ChildPipelineCommandClient, ChildPipelineRunClient, gitEnvWithoutRepoOverrides } from "./machines/pipelineRoutes.js";
 
 registerAppTestHooks();
+
+/** The origin every test workspace carries: the route resolves it via
+ * `git remote get-url origin` and the spawned CLI must receive it verbatim. */
+const TEST_REPO_ORIGIN = "https://github.com/ReeceBDev/agentic-framework-2.git";
+
+/** Run a git command against a workspace with repo-override env vars
+ * stripped (pre-commit hooks leak GIT_DIR into the test process). */
+function gitIn(dir: string, args: string[]): string {
+  return execFileSync("git", ["-C", dir, ...args], { encoding: "utf8", env: gitEnvWithoutRepoOverrides() }).trim();
+}
+
+/** Turn dir into a real git clone-able workspace with the test origin (the
+ * route reads the origin from the repo; an empty dir no longer launches). */
+function makeGitWorkspace(dir: string, origin = TEST_REPO_ORIGIN): void {
+  execFileSync("git", ["init", "--quiet", dir], { env: gitEnvWithoutRepoOverrides() });
+  if (origin !== "") gitIn(dir, ["remote", "add", "origin", origin]);
+}
 
 /** Stub start-run CLI: records argv + goal-file content, then succeeds or
  * fails depending on STUB_MODE (the child inherits this process's env). */
@@ -52,6 +70,7 @@ describe("buildApp pipeline run route", () => {
 
   beforeEach(async () => {
     workDir = await mkdtemp(join(tmpdir(), "pi-web-pipeline-route-test-"));
+    makeGitWorkspace(workDir);
     stubPath = await writeStubScript(workDir);
     stubMode = process.env["STUB_MODE"];
     process.env["STUB_ARGV_OUT"] = join(workDir, "argv.json");
@@ -76,10 +95,50 @@ describe("buildApp pipeline run route", () => {
     const argvOut = process.env["STUB_ARGV_OUT"];
     if (argvOut === undefined) throw new Error("stub argv output path not configured");
     const recorded: unknown = JSON.parse(await readFile(argvOut, "utf8"));
+    // The contract passes through whatever git resolves the origin to (this
+    // box's global config may rewrite https://github.com/ to its ssh form).
+    const resolvedOrigin = gitIn(workDir, ["remote", "get-url", "origin"]);
+    expect(resolvedOrigin).not.toBe("");
     expect(recorded).toMatchObject({
-      argv: ["--request-id", expect.stringMatching(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/), "--repo", workDir, "--goal-file", expect.stringMatching(/goal\.txt$/), "--sketch", join(workDir, "sketch.png"), "--actor", "rbowen"],
+      argv: ["--request-id", expect.stringMatching(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/), "--origin", resolvedOrigin, "--goal-file", expect.stringMatching(/goal\.txt$/), "--sketch", join(workDir, "sketch.png"), "--actor", "rbowen"],
       goal: "Ship the flinger fix",
     });
+  });
+
+  it("rejects a workspace with no git origin without spawning the CLI", async () => {
+    const noOrigin = await mkdtemp(join(tmpdir(), "pi-web-pipeline-no-origin-"));
+    makeGitWorkspace(noOrigin, "");
+    let spawnCount = 0;
+    appTestContext.pipelineRunner = { run: () => { spawnCount += 1; return Promise.resolve({ ok: true, projectRunId: "run-x" }); } };
+
+    const response = await appTestContext.app.inject({
+      method: "POST",
+      url: "/api/pipeline-runs",
+      payload: { repoPath: noOrigin, goal: "Ship it" },
+    });
+
+    expect(response.statusCode).toBe(400);
+    expect(response.json()).toMatchObject({ ok: false, reason: "no_git_origin" });
+    expect(spawnCount).toBe(0);
+    await rm(noOrigin, { recursive: true, force: true });
+  });
+
+  it("rejects an origin that resolves to a local path without spawning the CLI", async () => {
+    const localOrigin = await mkdtemp(join(tmpdir(), "pi-web-pipeline-local-origin-"));
+    makeGitWorkspace(localOrigin, "/tmp/some/local/repo");
+    let spawnCount = 0;
+    appTestContext.pipelineRunner = { run: () => { spawnCount += 1; return Promise.resolve({ ok: true, projectRunId: "run-x" }); } };
+
+    const response = await appTestContext.app.inject({
+      method: "POST",
+      url: "/api/pipeline-runs",
+      payload: { repoPath: localOrigin, goal: "Ship it" },
+    });
+
+    expect(response.statusCode).toBe(400);
+    expect(response.json()).toMatchObject({ ok: false, reason: "origin_invalid" });
+    expect(spawnCount).toBe(0);
+    await rm(localOrigin, { recursive: true, force: true });
   });
 
   it("always sends --request-id as a lowercase UUID (release CLI contract)", async () => {
@@ -217,7 +276,7 @@ describe("buildApp pipeline run route", () => {
     process.env["PI_WEB_PIPELINE_START_RUN"] = stubPath;
     try {
       const client = new ChildPipelineRunClient();
-      const result = await client.run({ repoPath: workDir, goal: "env override" });
+      const result = await client.run({ repoOrigin: TEST_REPO_ORIGIN, goal: "env override" });
       expect(result).toEqual({ ok: true, projectRunId: "run-123" });
     } finally {
       if (previous === undefined) delete process.env["PI_WEB_PIPELINE_START_RUN"];
