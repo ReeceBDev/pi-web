@@ -466,6 +466,10 @@ export class PiWebApp extends LitElement {
     this.systemLightThemeMedia?.addEventListener("change", this.onSystemLightThemeChange);
     this.applyPreferredTheme(false);
     this.connectRealtime();
+    // Reload recovery for pipeline runs runs before route restore: rebuild
+    // the launched runs' chat rows from the recovery seed, so the deep link
+    // in the URL resolves and the from=0 event replay folds each run back.
+    this.sessions.recoverPipelineRuns();
     this.syncSessionUnreadMachines();
     this.piWebStatusTimer = window.setInterval(() => { this.schedulePiWebStatusRefresh(); }, PI_WEB_STATUS_REFRESH_MS);
     this.scheduleSelectedSessionRefresh();

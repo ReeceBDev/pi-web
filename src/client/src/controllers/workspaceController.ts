@@ -40,7 +40,7 @@ export class WorkspaceController {
     private readonly getState: GetState,
     private readonly setState: SetState,
     private readonly updateUrl: UpdateUrl,
-    private readonly sessions: Pick<SessionController, "clearActiveSession" | "preferredSession" | "selectSession">,
+    private readonly sessions: Pick<SessionController, "clearActiveSession" | "preferredSession" | "selectSession" | "sessionsWithRecoveredPipelineRuns">,
     private readonly workspaceSelection: WorkspaceSelectionMemory = new InMemoryWorkspaceSelectionMemory(),
     deps: WorkspaceControllerDependencies = {},
   ) {
@@ -136,7 +136,7 @@ export class WorkspaceController {
         || selectedMachineId(this.getState()) !== machineId
         || this.getState().selectedWorkspace?.id !== workspace.id
         || this.getState().selectedProject?.id !== workspace.projectId) return;
-      const sessions = mergeCachedNewSessions(workspace.path, loadedSessions, machineId);
+      const sessions = this.sessions.sessionsWithRecoveredPipelineRuns(mergeCachedNewSessions(workspace.path, loadedSessions, machineId), workspace.path, machineId);
       this.setState({
         sessions,
         // A fresh listing is newer than the catalog snapshot; write it back so

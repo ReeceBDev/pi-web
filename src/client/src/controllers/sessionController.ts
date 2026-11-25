@@ -5,6 +5,7 @@ import { forgetCachedNewSession, isCachedNewSessionInfo, markCachedNewSessionInf
 import { textMessage } from "../chatMessages";
 import type { ChatLine, ChatPart, PipelineDecisionCard } from "../components/shared";
 import { openPipelineRunEventStream, parsePipelineRunFrame, type PipelineCardFrame, type PipelineRunEventStream } from "../pipelineRunEvents";
+import { forgetCachedPipelineRun, loadCachedPipelineRuns, rememberCachedPipelineRun, type CachedPipelineRun } from "../pipelineRunStore";
 import { machineSessionKey } from "../machineKeys";
 import { isCreatingSessionId } from "../route";
 import { clearDraft, moveDraft, saveDraft } from "../promptDraftStorage";
@@ -68,6 +69,9 @@ export interface SessionControllerDependencies {
   socket?: SessionEventSocket;
   transcripts?: ChatTranscriptStore;
   notifications?: SessionNotificationSessionBridge;
+  /** Storage backing the pipeline run recovery seed; production omits this
+   * (browser localStorage). Tests pass a MemoryStorage for isolation. */
+  pipelineRunStorage?: Storage | undefined;
   navigateToSession?: (session: SessionInfo | undefined, options?: NavigationDestinationOptions) => Promise<boolean>;
   replacePromptEditorText?: (replacement: PromptEditorTextReplacement) => void | Promise<void>;
   onSelectedSessionReady?: (selection: SelectedSessionReady) => void;
@@ -138,7 +142,8 @@ interface PendingSessionStart {
 
 /** In-memory state for one pipeline run, keyed by projectRunId (the event
  * frame aggregate id). Fed only by the event stream and the launch ack; it
- * dies with the page — no storage, no polling. */
+ * dies with the page — no polling. Reload recovery rebuilds it purely from
+ * the stream replay (from=0), so every frame must fold idempotently. */
 interface PipelineRunMemory {
   lifecycle: "started" | "finished";
   /** Latest transition's "to" phase; empty until the first transition frame. */
@@ -147,6 +152,10 @@ interface PipelineRunMemory {
   closeStatus?: string;
   /** The run's open approval card; consumed/expired frames remove it. */
   card?: PipelineCardMemory | undefined;
+  /** Phases already noted as a chat line on the run's row: a from=0 replay
+   * re-delivers every transition, and each phase line must be appended
+   * exactly once no matter how often the stream replays. */
+  notedPhases: Set<string>;
 }
 
 /** The run's open card, with this client's decision bookkeeping: the buttons
@@ -201,6 +210,7 @@ export class SessionController {
   private readonly beginNavigationOperation: SessionControllerDependencies["beginNavigationOperation"];
   private readonly browserErrors: BrowserErrorReporter;
   private readonly createPipelineEventStream: SessionControllerDependencies["createPipelineEventStream"];
+  private readonly pipelineRunStorage: SessionControllerDependencies["pipelineRunStorage"];
   /** One event stream for the whole page (all runs ride one stream; frames
    * route by projectRunId). Opened lazily on the first launch ack. */
   private pipelineEventStream: PipelineRunEventStream | undefined;
@@ -251,6 +261,7 @@ export class SessionController {
     this.captureNavigation = deps.captureNavigation;
     this.beginNavigationOperation = deps.beginNavigationOperation;
     this.createPipelineEventStream = deps.createPipelineEventStream;
+    this.pipelineRunStorage = deps.pipelineRunStorage;
     this.browserErrors = new BrowserErrorReporter(getState, setState);
   }
 
@@ -659,19 +670,107 @@ export class SessionController {
     this.dropNextQueuedSessionMessage(pending.tempId);
     this.appendPipelineLines(pending, [line]);
     // The ack seeds the run's in-memory state so the card row exists before
-    // the first frame arrives; from here the event stream drives the run.
-    if (launched && pending.pipelineRunId !== undefined) this.registerPipelineRunRow(pending.pipelineRunId, pending);
+    // the first frame arrives, and the recovery seed remembers the run so a
+    // reload rebuilds the row; from here the event stream drives everything.
+    if (launched && pending.pipelineRunId !== undefined) {
+      rememberCachedPipelineRun(this.cachedPipelineRunRecord(pending.pipelineRunId, pending, text), this.pipelineRunStorage);
+      this.registerPipelineRunRow(pending.pipelineRunId, pending);
+    }
+  }
+
+  /** The recovery seed for a freshly launched run (see pipelineRunStore). */
+  private cachedPipelineRunRecord(runId: string, pending: PendingSessionStart, goal: string): CachedPipelineRun {
+    return {
+      runId,
+      tempId: pending.tempId,
+      cwd: pending.cwd,
+      goal,
+      machineId: pending.machineId,
+      workspaceId: pending.workspaceId,
+      projectId: pending.originWorkspace.projectId,
+      createdAt: new Date().toISOString(),
+      lifecycle: "started",
+      phase: "",
+    };
   }
 
   /** Attach a launched run to this page: seed the registry entry, index the
    * row for O(1) frame routing, open the shared event stream, and render the
    * (initially idle) card line. */
   private registerPipelineRunRow(runId: string, pending: PendingSessionStart): void {
-    if (!this.pipelineRuns.has(runId)) this.pipelineRuns.set(runId, { lifecycle: "started", phase: "" });
+    if (!this.pipelineRuns.has(runId)) this.pipelineRuns.set(runId, { lifecycle: "started", phase: "", notedPhases: new Set() });
     this.pipelineRowsByRunId.set(runId, pending);
     this.openPipelineEventStream();
     this.showPipelineRunActivity(pending);
     this.updatePipelineCardLine(pending, runId);
+  }
+
+  /** Reload recovery: rebuild every cached run's chat row from the recovery
+   * seed, then let the from=0 stream replay fold each run back to the
+   * pipeline's truth (phases, card, closure). No pull channel: recovery uses
+   * the same push stream the live row rides, nothing else. Call once at
+   * boot, before route restore, so a deep link to a run row resolves. */
+  recoverPipelineRuns(): void {
+    for (const record of loadCachedPipelineRuns(this.pipelineRunStorage)) {
+      if (this.pipelineRowsByRunId.has(record.runId)) continue;
+      const pending = this.recoveredPipelineRow(record);
+      this.pendingSessionStarts.set(pending.tempId, pending);
+      this.registerPipelineRunRow(record.runId, pending);
+    }
+  }
+
+  /** Rebuild a launched run's chat row from its cached record — the live
+   * row's exact shape, with pipelineLaunchAttempted already true (the run
+   * exists; a send must never launch a second run). The lines seeded here
+   * are exactly the lines the live page had before any frame; every later
+   * line comes from the replay. */
+  private recoveredPipelineRow(record: CachedPipelineRun): PendingSessionStart {
+    const originWorkspace: Workspace = { id: record.workspaceId, projectId: record.projectId, path: record.cwd, label: record.cwd, isMain: true, effectiveConfig: {} };
+    const session: ClientPendingStartSessionInfo = {
+      id: record.tempId,
+      path: `pi-web://pending-session/${record.tempId}`,
+      cwd: record.cwd,
+      persisted: false,
+      name: "New session",
+      created: record.createdAt,
+      modified: record.createdAt,
+      messageCount: 0,
+      firstMessage: record.goal,
+      clientPendingStart: true,
+      machineId: record.machineId,
+    };
+    const pending: PendingSessionStart = {
+      tempId: record.tempId,
+      originWorkspace,
+      workspaceId: record.workspaceId,
+      cwd: record.cwd,
+      machineId: record.machineId,
+      expectedNavigation: this.navigationSelection(),
+      pendingUrlPublished: false,
+      session,
+      queuedSends: [],
+      discarded: false,
+      pipeline: true,
+      pipelineLaunchAttempted: true,
+      pipelineRunId: record.runId,
+      pipelineLines: [
+        textMessage("user", record.goal),
+        textMessage("system", `Pipeline run started · ${record.runId} · decision cards post here`),
+      ],
+    };
+    return pending;
+  }
+
+  /** Sidebar merge: recovered pipeline rows are not backend sessions, so no
+   * server listing ever contains them; a workspace load must graft them onto
+   * the fetched list or a reload would hide a live run from the sessions
+   * bar. */
+  sessionsWithRecoveredPipelineRuns(sessions: SessionInfo[], cwd: string, machineId: string): SessionInfo[] {
+    const listed = new Set(sessions.map((session) => session.id));
+    const recovered = Array.from(this.pendingSessionStarts.values())
+      .filter((pending) => pending.pipeline === true && !pending.discarded && pending.cwd === cwd && pending.machineId === machineId && !listed.has(pending.tempId))
+      .map((pending) => pending.session);
+    return recovered.length === 0 ? sessions : [...recovered, ...sessions];
   }
 
   /** Open the one-per-page EventSource subscription. All runs ride a single
@@ -749,24 +848,42 @@ export class SessionController {
   private openPipelineRunMemory(runId: string): PipelineRunMemory {
     const existing = this.pipelineRuns.get(runId);
     if (existing !== undefined) return existing;
-    const fresh: PipelineRunMemory = { lifecycle: "started", phase: "" };
+    const fresh: PipelineRunMemory = { lifecycle: "started", phase: "", notedPhases: new Set() };
     this.pipelineRuns.set(runId, fresh);
     return fresh;
   }
 
   private applyPipelineTransition(runId: string, memory: PipelineRunMemory, frame: { lifecycle: "started" | "finished" | undefined; to: string | undefined; reasonCode: string | undefined }): void {
     if (frame.lifecycle === "finished") {
+      const wasLive = memory.lifecycle !== "finished";
       memory.lifecycle = "finished";
       memory.closeStatus = frame.reasonCode ?? "unknown";
       memory.card = undefined;
+      // The run is settled: the recovery seed dies with it, so closed runs
+      // never resurrect as rows on a later reload. The open row keeps its
+      // closed note for this page's lifetime, exactly as before.
+      forgetCachedPipelineRun(runId, this.pipelineRunStorage);
       const pending = this.pipelineRowsByRunId.get(runId);
-      if (pending !== undefined) this.appendPipelineLines(pending, [textMessage("system", `Pipeline run closed · ${memory.closeStatus}`)]);
+      if (pending !== undefined && wasLive) this.appendPipelineLines(pending, [textMessage("system", `Pipeline run closed · ${memory.closeStatus}`)]);
       return;
     }
     if (frame.to === undefined || memory.phase === frame.to) return;
+    const phaseAlreadyNoted = memory.notedPhases.has(frame.to);
     memory.phase = frame.to;
+    this.updateCachedPipelineRunPhase(runId, frame.to);
     const pending = this.pipelineRowsByRunId.get(runId);
-    if (pending !== undefined && memory.lifecycle === "started") this.appendPipelineLines(pending, [textMessage("system", `Pipeline phase · ${frame.to}`)]);
+    if (pending !== undefined && memory.lifecycle === "started" && !phaseAlreadyNoted) {
+      memory.notedPhases.add(frame.to);
+      this.appendPipelineLines(pending, [textMessage("system", `Pipeline phase · ${frame.to}`)]);
+    }
+  }
+
+  /** Fold a replayed phase move into the recovery seed, so a reload that
+   * lands before the next frame still recovers the run at its true phase. */
+  private updateCachedPipelineRunPhase(runId: string, phase: string): void {
+    const cached = loadCachedPipelineRuns(this.pipelineRunStorage).find((candidate) => candidate.runId === runId);
+    if (cached === undefined) return;
+    rememberCachedPipelineRun({ ...cached, phase }, this.pipelineRunStorage);
   }
 
   private applyPipelineCardFrame(memory: PipelineRunMemory, card: PipelineCardFrame): void {
@@ -1290,7 +1407,11 @@ export class SessionController {
     if (pendingStart !== undefined) {
       pendingStart.discarded = true;
       pendingStart.queuedSends = [];
-      if (pendingStart.pipelineRunId !== undefined) this.pipelineRowsByRunId.delete(pendingStart.pipelineRunId);
+      if (pendingStart.pipelineRunId !== undefined) {
+        this.pipelineRowsByRunId.delete(pendingStart.pipelineRunId);
+        // A discarded row must not resurrect on the next reload.
+        forgetCachedPipelineRun(pendingStart.pipelineRunId, this.pipelineRunStorage);
+      }
     }
     else {
       void this.api.stop(session, selectedMachineId(this.getState())).catch(() => {

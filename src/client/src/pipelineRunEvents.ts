@@ -28,7 +28,11 @@ export interface PipelineCardFrame {
  * when the pipeline worker is unreachable) and the server forwards the
  * Last-Event-ID header, so resume replay is handled upstream. */
 export function openPipelineRunEventStream(onFrame: (data: string) => void): PipelineRunEventStream {
-  const source = new EventSource(resolveAppUrl("api/pipeline-runs/events"));
+  // from=0: every open replays the run's full event history and the client
+  // fold converges on the pipeline's truth — reload recovery is replay only
+  // (no pull channel, no status polling). Re-delivered frames are inert: the
+  // fold and the row's line bookkeeping are idempotent.
+  const source = new EventSource(resolveAppUrl("api/pipeline-runs/events?from=0"));
   const forward = (event: Event): void => {
     // Named SSE events ("event: transition" / "event: card") arrive as
     // MessageEvents; anything else cannot carry a frame.

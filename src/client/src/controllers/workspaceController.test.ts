@@ -61,7 +61,7 @@ interface Harness {
   controller: WorkspaceController;
   state: () => AppState;
   clearActiveSession: ReturnType<typeof vi.fn>;
-  sessions: Pick<SessionController, "clearActiveSession" | "preferredSession" | "selectSession">;
+  sessions: Pick<SessionController, "clearActiveSession" | "preferredSession" | "selectSession" | "sessionsWithRecoveredPipelineRuns">;
   updateUrl: ReturnType<typeof vi.fn>;
   backgroundErrors: { message: string; error: unknown }[];
   setState: (patch: Partial<AppState>) => void;
@@ -80,10 +80,11 @@ function harness(
   let state: AppState = { ...initialAppState(), ...initial };
   const setState = (patch: Partial<AppState>) => { state = { ...state, ...patch }; };
   const clearActiveSession = vi.fn();
-  const sessions: Pick<SessionController, "clearActiveSession" | "preferredSession" | "selectSession"> = {
+  const sessions: Pick<SessionController, "clearActiveSession" | "preferredSession" | "selectSession" | "sessionsWithRecoveredPipelineRuns"> = {
     clearActiveSession,
     preferredSession: vi.fn(),
     selectSession: vi.fn(),
+    sessionsWithRecoveredPipelineRuns: vi.fn((listed: SessionInfo[]) => listed),
   };
   const updateUrl = vi.fn();
   const backgroundErrors: { message: string; error: unknown }[] = [];
