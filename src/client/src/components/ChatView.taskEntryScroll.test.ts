@@ -30,7 +30,7 @@ function rect(top: number, bottom: number): DOMRect {
   return { top, bottom, height: bottom - top, width: 0, left: 0, right: 0, x: 0, y: 0, toJSON: () => "" };
 }
 
-async function mountedView(sessionId: string) {
+async function mountedView(sessionId: string, geometry?: { scrollHeight?: number }) {
   const view = new ChatView();
   view.sessionId = sessionId;
   view.messages = [
@@ -43,22 +43,26 @@ async function mountedView(sessionId: string) {
   await view.updateComplete;
   const scroller = view.renderRoot.querySelector<HTMLDivElement>(".chat");
   if (scroller === null) throw new Error("Expected chat scroller");
-  // happy-dom does no layout; stub geometry so the transcript is taller than the viewport.
-  Object.defineProperties(scroller, { clientHeight: { value: 300 }, scrollHeight: { value: 6000 } });
-  vi.spyOn(scroller, "getBoundingClientRect").mockReturnValue(rect(0, 300));
+  stubChatGeometry(scroller, geometry?.scrollHeight ?? 6000);
   return { view, scroller };
+}
+
+// happy-dom does no layout; stub geometry so the transcript is taller than the viewport.
+function stubChatGeometry(scroller: HTMLDivElement, scrollHeight: number) {
+  Object.defineProperties(scroller, { clientHeight: { value: 300 }, scrollHeight: { value: scrollHeight } });
+  vi.spyOn(scroller, "getBoundingClientRect").mockReturnValue(rect(0, 300));
 }
 
 // Anchor nodes are re-created on session switch, so stub their geometry only
 // after the switch has rendered, then run the scheduled restore frame.
-async function switchSession(view: ChatView, sessionId: string, lastAnchorTop?: number) {
+async function switchSession(view: ChatView, sessionId: string, lastAnchorTop?: number, lastAnchorHeight = 400) {
   view.sessionId = sessionId;
   await view.updateComplete;
   if (lastAnchorTop !== undefined) {
     const anchors = view.renderRoot.querySelectorAll<HTMLElement>("[data-scroll-anchor-id]");
     const last = anchors[anchors.length - 1];
     if (last === undefined) throw new Error("Expected scroll anchors");
-    vi.spyOn(last, "getBoundingClientRect").mockReturnValue(rect(lastAnchorTop, lastAnchorTop + 400));
+    vi.spyOn(last, "getBoundingClientRect").mockReturnValue(rect(lastAnchorTop, lastAnchorTop + lastAnchorHeight));
   }
   flushFrame();
   await view.updateComplete;
@@ -94,5 +98,67 @@ describe("ChatView task-entry scroll (rbowen)", () => {
     await switchSession(view, "queued-b");
     expect(scroller.scrollTop).toBe(6000);
     expect(view.renderRoot.querySelector(".jump-to-bottom")).toBeNull();
+  });
+
+  it("a newest message that fits the screen lands at the true bottom, never past the end", async () => {
+    const { view, scroller } = await mountedView("short-a", { scrollHeight: 1000 });
+    await switchSession(view, "short-b", 900, 100);
+    expect(scroller.scrollTop).toBe(700);
+    expect(view.renderRoot.querySelector(".jump-to-bottom")).toBeNull();
+  });
+
+  it("a first open with an empty transcript lands on the newest message once it arrives", async () => {
+    const view = new ChatView();
+    view.sessionId = "fresh-a";
+    view.messages = [];
+    document.body.append(view);
+    await view.updateComplete;
+    flushFrame();
+    await view.updateComplete;
+    const scroller = view.renderRoot.querySelector<HTMLDivElement>(".chat");
+    if (scroller === null) throw new Error("Expected chat scroller");
+    stubChatGeometry(scroller, 6000);
+    view.messages = [
+      { role: "user", parts: [{ type: "text", text: "one" }] },
+      { role: "assistant", parts: [{ type: "text", text: "two" }] },
+    ];
+    await view.updateComplete;
+    const anchors = view.renderRoot.querySelectorAll<HTMLElement>("[data-scroll-anchor-id]");
+    const last = anchors[anchors.length - 1];
+    if (last === undefined) throw new Error("Expected scroll anchors");
+    vi.spyOn(last, "getBoundingClientRect").mockReturnValue(rect(5600, 6000));
+    flushFrame();
+    await view.updateComplete;
+    expect(scroller.scrollTop).toBe(5600);
+    expect(view.renderRoot.querySelector(".jump-to-bottom")).not.toBeNull();
+  });
+
+  it("a message arriving after entry re-lands the newest line", async () => {
+    const { view, scroller } = await mountedView("stale-a");
+    await switchSession(view, "stale-b", 2600);
+    expect(scroller.scrollTop).toBe(2600);
+    view.messages = [...view.messages, { role: "assistant", parts: [{ type: "text", text: "three" }] }];
+    await view.updateComplete;
+    const anchors = view.renderRoot.querySelectorAll<HTMLElement>("[data-scroll-anchor-id]");
+    const last = anchors[anchors.length - 1];
+    if (last === undefined) throw new Error("Expected scroll anchors");
+    // Viewport-relative: scrollTop still 2600, so the new last anchor sits at offset 3000.
+    vi.spyOn(last, "getBoundingClientRect").mockReturnValue(rect(3000, 3400));
+    flushFrame();
+    await view.updateComplete;
+    expect(scroller.scrollTop).toBe(5600);
+  });
+
+  it("scrolling after entry stops the re-alignment", async () => {
+    const { view, scroller } = await mountedView("user-a");
+    await switchSession(view, "user-b", 5600);
+    expect(scroller.scrollTop).toBe(5600);
+    scroller.scrollTop = 1000;
+    scroller.dispatchEvent(new Event("scroll"));
+    view.messages = [...view.messages, { role: "assistant", parts: [{ type: "text", text: "three" }] }];
+    await view.updateComplete;
+    flushFrame();
+    await view.updateComplete;
+    expect(scroller.scrollTop).toBe(1000);
   });
 });
