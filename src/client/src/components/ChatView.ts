@@ -8,7 +8,10 @@ import { groupChatMessages, summarizeChatGroup, type ChatGroup } from "../chatGr
 import { writeClipboardText } from "../clipboard";
 import { capturePrependScrollAnchor, PREPEND_RESTORE_SETTLE_FRAMES, restorePrependScrollAnchor, type PrependScrollAnchor } from "../chatScrollAnchoring";
 import { shouldRequestEarlierMessages } from "../chatHistoryLoading";
-import { ChatScrollController, distanceFromScrollBottom, findFirstVisibleArticle, isNearScrollBottom, type ChatAnchorScrollPosition, type ChatScrollRestoreResult } from "../chatScrollPosition";
+import { ChatScrollController, distanceFromScrollBottom, findFirstVisibleArticle, hasUsableScrollViewport, isNearScrollBottom, type ChatAnchorScrollPosition, type ChatScrollRestoreResult } from "../chatScrollPosition";
+
+/** rbowen (task-entry-newest-line): frames spent re-asserting the entry placement while late layout settles — the chat scroller sets overflow-anchor: none, so nothing else compensates drift above the viewport. Same window as the prepend restore. */
+const ENTRY_ALIGN_SETTLE_FRAMES = PREPEND_RESTORE_SETTLE_FRAMES;
 import type { AskUserSubmission, PendingAskUser, PendingExtensionDialog, QueuedSessionMessage, SessionActivity, SessionRef, SessionStatus, SessionWarningSeverity } from "../api";
 import type { ClosedExtensionDialog } from "../appState";
 import {
@@ -243,6 +246,10 @@ export class ChatView extends LitElement {
   /** rbowen (task-entry-newest-line): session still waiting for its post-entry newest-line placement; cleared by any user scroll. */
   private entryAlignSessionId: string | undefined;
   private entryAlignFrame: number | undefined;
+  private entryAlignLoopToken = 0;
+  private entryAlignSettleActive = false;
+  private lastEntryAlignScrollTop: number | undefined;
+  private entryAlignReleaseFrames: number[] = [];
   private prependRestoreToken = 0;
   @state() private loadMoreRequested = false;
   private readonly onViewportResize = () => {
@@ -307,6 +314,9 @@ export class ChatView extends LitElement {
       cancelAnimationFrame(this.entryAlignFrame);
       this.entryAlignFrame = undefined;
     }
+    this.entryAlignLoopToken += 1;
+    this.cancelEntryAlignReleaseFrames();
+    this.releaseEntryAlignSuppression(this.entryAlignLoopToken);
     if (this.loadMoreCheckFrame !== undefined) cancelAnimationFrame(this.loadMoreCheckFrame);
     if (this.scrollToBottomFrame !== undefined) cancelAnimationFrame(this.scrollToBottomFrame);
     if (this.scrollToOpenAskFrame !== undefined) {
@@ -339,6 +349,9 @@ export class ChatView extends LitElement {
     this.pendingScrollRestoreSessionId = undefined;
     this.pendingScrollRestorePosition = undefined;
     this.entryAlignSessionId = undefined;
+    this.entryAlignLoopToken += 1;
+    this.entryAlignSettleActive = false;
+    this.cancelEntryAlignReleaseFrames();
     this.prependRestoreToken += 1;
     if (this.restoreScrollFrame !== undefined) {
       cancelAnimationFrame(this.restoreScrollFrame);
@@ -1257,8 +1270,72 @@ export class ChatView extends LitElement {
     this.entryAlignFrame = requestAnimationFrame(() => {
       this.entryAlignFrame = undefined;
       if (this.entryAlignSessionId !== this.sessionId || this.userScrollActive()) return;
-      this.withSuppressedScrollSave(() => { this.applyEntryScrollPosition(); });
+      this.runEntryAlignSettle();
     });
+  }
+
+  /** rbowen (task-entry-newest-line): re-assert the entry placement for a bounded settle window. The chat scroller disables native scroll anchoring (overflow-anchor: none), so late layout above the viewport — images, code fonts, markdown settle — drifts the newest line after the placement write and nothing else corrects it; each frame recomputes from live rects until the window ends. Ends early at the first user scroll: unsuppressed scroll events clear the entry flag, and a scrollTop move we did not write (scrollbar, keys) is treated as user intent too. */
+  private runEntryAlignSettle(): void {
+    const token = ++this.entryAlignLoopToken;
+    let frames = 0;
+    let geometry: { scrollTop: number; scrollHeight: number; clientHeight: number } | undefined;
+    this.suppressScrollSave = true;
+    this.entryAlignSettleActive = true;
+    this.lastEntryAlignScrollTop = undefined;
+    const settle = () => {
+      const chat = this.chat;
+      if (token !== this.entryAlignLoopToken || this.entryAlignSessionId !== this.sessionId) {
+        this.releaseEntryAlignSuppression(token);
+        return;
+      }
+      if (chat === undefined || !hasUsableScrollViewport(chat)) {
+        // Nothing can be aligned in an unusable viewport; park the window — a
+        // later content change schedules a fresh one. Parking also keeps
+        // fake-timer test environments from draining a self-rescheduling frame
+        // chain that never ends.
+        this.releaseEntryAlignSuppression(token);
+        return;
+      }
+      if (!this.userScrollActive()) {
+        if (this.lastEntryAlignScrollTop !== undefined && chat.scrollTop !== this.lastEntryAlignScrollTop) {
+          this.entryAlignSessionId = undefined;
+          this.releaseEntryAlignSuppression(token);
+          return;
+        }
+        const next = { scrollTop: chat.scrollTop, scrollHeight: chat.scrollHeight, clientHeight: chat.clientHeight };
+        // Re-apply only when something actually moved — with stable geometry the
+        // placement is already held, and redundant writes would fight overlays
+        // and scroll listeners that must stay silent.
+        if (geometry?.scrollTop !== next.scrollTop || geometry.scrollHeight !== next.scrollHeight || geometry.clientHeight !== next.clientHeight) {
+          this.applyEntryScrollPosition();
+          this.lastEntryAlignScrollTop = chat.scrollTop;
+        }
+        geometry = next;
+      }
+      frames += 1;
+      if (frames < ENTRY_ALIGN_SETTLE_FRAMES) requestAnimationFrame(settle);
+      else this.releaseEntryAlignSuppression(token);
+    };
+    settle();
+  }
+
+  /** rbowen (task-entry-newest-line): release the settle window's scroll-save suppression once the placement's trailing scroll events drain, without clobbering a live prepend restore. The draining frames are token-checked before they schedule and canceled on removal — a frame scheduled past disconnection would resurface inside whatever requestAnimationFrame the environment installs later (happy-dom queues them across tests) and break the installer. */
+  private releaseEntryAlignSuppression(token: number): void {
+    if (token === this.entryAlignLoopToken) this.entryAlignSettleActive = false;
+    if (!this.isConnected) return;
+    this.entryAlignReleaseFrames.push(requestAnimationFrame(() => {
+      if (!this.isConnected || token !== this.entryAlignLoopToken || this.entryAlignSettleActive) return;
+      this.entryAlignReleaseFrames.push(requestAnimationFrame(() => {
+        if (token !== this.entryAlignLoopToken || this.entryAlignSettleActive) return;
+        if (!this.suppressLoadMoreRequests) this.suppressScrollSave = false;
+      }));
+    }));
+  }
+
+  /** rbowen (task-entry-newest-line): cancel release frames still pending for an abandoned window so they never fire after removal or session switch. */
+  private cancelEntryAlignReleaseFrames(): void {
+    for (const handle of this.entryAlignReleaseFrames) cancelAnimationFrame(handle);
+    this.entryAlignReleaseFrames = [];
   }
 
   /** rbowen (task-entry-scroll): entering a task lands on its newest content, never the previously saved reading position — an open ask or dialog aligned to the top, a live task pinned to the bottom following along, an idle task with its newest message's top line at the top of the screen (queued prompts count as live: the task is about to stream, so it must follow). */
@@ -1279,7 +1356,7 @@ export class ChatView extends LitElement {
     this.restoreScrollFrame = requestAnimationFrame(() => {
       this.restoreScrollFrame = undefined;
       if (this.sessionId !== sessionId) return;
-      this.withSuppressedScrollSave(() => { this.applyEntryScrollPosition(); });
+      this.runEntryAlignSettle();
     });
   }
 
@@ -1375,7 +1452,9 @@ export class ChatView extends LitElement {
       }
       requestAnimationFrame(() => {
         if (token !== this.prependRestoreToken) return;
-        this.suppressScrollSave = false;
+        // rbowen (task-entry-newest-line): an entry settle window may be holding
+        // suppression for its own loop — let its release win.
+        if (!this.entryAlignSettleActive) this.suppressScrollSave = false;
         this.suppressLoadMoreRequests = false;
       });
     };

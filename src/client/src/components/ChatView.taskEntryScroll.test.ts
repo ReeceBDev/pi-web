@@ -62,10 +62,18 @@ async function switchSession(view: ChatView, sessionId: string, lastAnchorTop?: 
     const anchors = view.renderRoot.querySelectorAll<HTMLElement>("[data-scroll-anchor-id]");
     const last = anchors[anchors.length - 1];
     if (last === undefined) throw new Error("Expected scroll anchors");
-    vi.spyOn(last, "getBoundingClientRect").mockReturnValue(rect(lastAnchorTop, lastAnchorTop + lastAnchorHeight));
+    stubAnchorAt(view, last, lastAnchorTop, lastAnchorHeight);
   }
   flushFrame();
   await view.updateComplete;
+}
+
+// A real browser reports viewport-relative rects that move with the scroll;
+// the settle loop re-reads rects every frame, so the stub must be dynamic too.
+function stubAnchorAt(view: ChatView, element: HTMLElement, docTop: number, height = 400) {
+  const scroller = view.renderRoot.querySelector<HTMLDivElement>(".chat");
+  if (scroller === null) throw new Error("Expected chat scroller");
+  vi.spyOn(element, "getBoundingClientRect").mockImplementation(() => rect(docTop - scroller.scrollTop, docTop + height - scroller.scrollTop));
 }
 
 function liveStatus(sessionId: string, pendingMessageCount = 0) {
@@ -126,7 +134,7 @@ describe("ChatView task-entry scroll (rbowen)", () => {
     const anchors = view.renderRoot.querySelectorAll<HTMLElement>("[data-scroll-anchor-id]");
     const last = anchors[anchors.length - 1];
     if (last === undefined) throw new Error("Expected scroll anchors");
-    vi.spyOn(last, "getBoundingClientRect").mockReturnValue(rect(5600, 6000));
+    stubAnchorAt(view, last, 5600);
     flushFrame();
     await view.updateComplete;
     expect(scroller.scrollTop).toBe(5600);
@@ -142,8 +150,8 @@ describe("ChatView task-entry scroll (rbowen)", () => {
     const anchors = view.renderRoot.querySelectorAll<HTMLElement>("[data-scroll-anchor-id]");
     const last = anchors[anchors.length - 1];
     if (last === undefined) throw new Error("Expected scroll anchors");
-    // Viewport-relative: scrollTop still 2600, so the new last anchor sits at offset 3000.
-    vi.spyOn(last, "getBoundingClientRect").mockReturnValue(rect(3000, 3400));
+    // The new last anchor sits at document offset 5600.
+    stubAnchorAt(view, last, 5600);
     flushFrame();
     await view.updateComplete;
     expect(scroller.scrollTop).toBe(5600);
@@ -160,5 +168,19 @@ describe("ChatView task-entry scroll (rbowen)", () => {
     flushFrame();
     await view.updateComplete;
     expect(scroller.scrollTop).toBe(1000);
+  });
+
+  it("late layout drift above the newest line is corrected within the settle window", async () => {
+    const { view, scroller } = await mountedView("drift-a");
+    await switchSession(view, "drift-b", 5600);
+    expect(scroller.scrollTop).toBe(5600);
+    // Content above shrank 400px after the placement write: the anchor moved
+    // from document offset 5600 to 5100. The next settle frame re-lands it.
+    const anchors = view.renderRoot.querySelectorAll<HTMLElement>("[data-scroll-anchor-id]");
+    const last = anchors[anchors.length - 1];
+    if (last === undefined) throw new Error("Expected scroll anchors");
+    stubAnchorAt(view, last, 5100);
+    flushFrame();
+    expect(scroller.scrollTop).toBe(5100);
   });
 });
