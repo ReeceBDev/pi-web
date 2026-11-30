@@ -30,6 +30,7 @@ import { HttpRequestError } from "../api/http";
 import { sessionCleanupRequestKey } from "../sessionCleanupUi";
 import { selectedNotificationView } from "../sessionNotifications";
 import { SessionUnreadController } from "../sessionUnread";
+import { SessionRowColorsController } from "../sessionRowColors";
 import { initialSessionWarningVisibilityState, reconcileSessionWarningVisibility, toggleSessionWarnings } from "../sessionWarningVisibility";
 import { RealtimeSocket, type BrowserRealtimeEvent } from "../sessionSocket";
 import { ServerNoticesController, visibleServerNotices } from "../serverNotices";
@@ -158,6 +159,19 @@ export class PiWebApp extends LitElement {
     },
   });
   @state() private unreadSessionIds: ReadonlySet<string> = this.sessionUnread.unreadSessionIds(selectedMachineId(this.state), this.state.sessions);
+  private readonly sessionRowColors = new SessionRowColorsController({
+    onChange: (machineId) => {
+      if (selectedMachineId(this.state) !== machineId) return;
+      this.syncRowColors();
+    },
+    onBackgroundError: (operation, machineId, error) => {
+      console.warn(`Failed to ${operation} session row color for ${machineId}`, error);
+    },
+  });
+  @state() private rowColors: Record<string, string> = {};
+  private readonly setRowColor = (sessionId: string, color: string | undefined): void => {
+    void this.sessionRowColors.set(sessionId, color, selectedMachineId(this.state));
+  };
   private unreadConnected = false;
   private committedChatIdentity: string | undefined;
   private readyChatIdentity: string | undefined;
@@ -343,6 +357,7 @@ export class PiWebApp extends LitElement {
   };
   private readonly onPageShow = () => {
     void this.sessionUnread.refreshAll();
+    void this.sessionRowColors.refresh(selectedMachineId(this.state));
     this.appShell.repairViewportPosition();
     this.retryPendingRemoteRouteRestoreSoon();
   };
@@ -425,6 +440,15 @@ export class PiWebApp extends LitElement {
     if (!sameStringSet(next, this.unreadSessionIds)) this.unreadSessionIds = next;
   }
 
+  private syncRowColors(): void {
+    const next = this.sessionRowColors.rowColors(selectedMachineId(this.state));
+    const current = this.rowColors;
+    const unchanged = Object.keys(next).length === Object.keys(current).length
+      && Object.keys(next).every((sessionId) => current[sessionId] === next[sessionId]);
+    if (unchanged) return;
+    this.rowColors = next;
+  }
+
   private isSessionSeen(machineId: string, session: SessionInfo): boolean {
     if (!this.unreadConnected) return false;
     const identity = unreadChatIdentity(machineId, session);
@@ -467,6 +491,7 @@ export class PiWebApp extends LitElement {
     this.applyPreferredTheme(false);
     this.connectRealtime();
     this.syncSessionUnreadMachines();
+    void this.sessionRowColors.refresh(selectedMachineId(this.state));
     this.piWebStatusTimer = window.setInterval(() => { this.schedulePiWebStatusRefresh(); }, PI_WEB_STATUS_REFRESH_MS);
     this.scheduleSelectedSessionRefresh();
     void this.loadClientConfig();
@@ -577,6 +602,7 @@ export class PiWebApp extends LitElement {
 
   private async refreshAfterBrowserResume(): Promise<void> {
     await this.sessionUnread.refreshAll();
+    void this.sessionRowColors.refresh(selectedMachineId(this.state));
     await Promise.all([
       this.sessions.refreshSelectedSession(),
       this.sessions.refreshCurrentWorkspaceSessions(selectedMachineId(this.state), "browser-resume"),
@@ -1606,6 +1632,7 @@ export class PiWebApp extends LitElement {
         // Live broadcasts are not replayed after a connection gap.
         void this.sessions.refreshCurrentWorkspaceSessions(machineId, "socket-reconnect");
         void this.sessionUnread.refresh(machineId);
+        void this.sessionRowColors.refresh(machineId);
         void this.serverNotices.refresh(machineId);
       },
       machineId,
@@ -1624,7 +1651,10 @@ export class PiWebApp extends LitElement {
       const socket = new RealtimeSocket();
       socket.connect(
         (event) => { this.handleMachineActivityEvent(machineId, event); },
-        () => { void this.sessionUnread.refresh(machineId); },
+        () => {
+          void this.sessionUnread.refresh(machineId);
+          void this.sessionRowColors.refresh(machineId);
+        },
         machineId,
       );
       this.machineRealtimeSockets.set(machineId, socket);
@@ -1646,11 +1676,13 @@ export class PiWebApp extends LitElement {
 
   private handleMachineActivityEvent(machineId: string, event: BrowserRealtimeEvent): void {
     if (event.type === "sessions.unread") this.sessionUnread.applyEvent(machineId, event);
+    else if (event.type === "sessions.rowColor") this.sessionRowColors.applyEvent(machineId, event);
     else if (event.type === "machine.status") this.machineStatus.apply(machineId, event.status);
   }
 
   private handleRealtimeEvent(machineId: string, event: BrowserRealtimeEvent): void {
     if (event.type === "sessions.unread") this.sessionUnread.applyEvent(machineId, event);
+    else if (event.type === "sessions.rowColor") this.sessionRowColors.applyEvent(machineId, event);
     else if (event.type === "notices.updated") this.serverNotices.applyEvent(machineId, event);
     else if (event.type === "machine.status") this.machineStatus.apply(machineId, event.status);
     else this.sessions.applyGlobalEvent(event);
@@ -1675,6 +1707,7 @@ export class PiWebApp extends LitElement {
     this.connectRealtime();
     this.sessionCleanupDialog = undefined;
     this.setState({ piWebStatus: undefined });
+    void this.sessionRowColors.refresh(next.selectedMachine?.id ?? "local");
     void this.loadPluginsForSelectedMachine();
   }
 
@@ -1954,6 +1987,8 @@ export class PiWebApp extends LitElement {
         .sessionActivities=${this.state.sessionActivities}
         .sendingPrompts=${this.state.sendingPrompts}
         .unreadSessionIds=${this.unreadSessionIds}
+        .rowColors=${this.rowColors}
+        .onSetRowColor=${this.setRowColor}
         .selectedSession=${this.state.selectedSession}
         .startingSessionCount=${this.state.startingSessionCount}
         .canStartSession=${!!this.state.selectedWorkspace}

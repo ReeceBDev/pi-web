@@ -544,6 +544,23 @@ export interface SessionUnreadEvent {
   unread: SessionUnreadSummary | null;
 }
 
+export const SESSION_ROW_COLOR_SESSION_ID_MAX_LENGTH = 512;
+/** Bound on the persisted per-session mark catalogue; a full store refuses new marks. */
+export const SESSION_ROW_COLOR_LIMIT = 4096;
+
+export interface SessionRowColorsSnapshot {
+  /** Session id to applied `#rrggbb` mark colour; sessions without a mark are absent. */
+  colors: Record<string, string>;
+}
+
+/** Last-write-wins delta for one session's row mark, broadcast to every device. */
+export interface SessionRowColorEvent {
+  type: "sessions.rowColor";
+  sessionId: string;
+  /** The applied `#rrggbb` colour, or null when the mark was cleared. */
+  color: string | null;
+}
+
 export const SESSION_NOTIFICATION_LIMIT = 100;
 export const SESSION_NOTIFICATION_MESSAGE_BYTES = 8 * 1024;
 
@@ -1404,6 +1421,7 @@ export type GlobalSessionEvent =
   | Extract<SessionUiEventBody, { type: "status.update" | "activity.update" | "session.name" | "session.created" }>
   | SessionNotificationSummaryEvent
   | SessionUnreadEvent
+  | SessionRowColorEvent
   | SessionStartupProgressEvent
   | ModelScopeChangedEvent
   | ServerNoticeEvent;

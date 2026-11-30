@@ -54,6 +54,8 @@ import {
   parseSessionNotificationInboxSnapshot,
   parseServerNoticeSnapshot,
   parseSessionStatus,
+  parseSessionRowColorEvent,
+  parseSessionRowColorsSnapshot,
   parseSessionUnreadCatalogSnapshot,
   parseSessionStreamSnapshot,
   parseSessionTranscriptSnapshot,
@@ -250,6 +252,8 @@ export const sessionsApi = {
     return [...runs.filter(run => !ids.has(run.id)), ...sessions];
   },
   unreadCatalog: (machineId = "local") => request(`${machinePrefix(machineId)}/sessions/unread`, parseSessionUnreadCatalogSnapshot, { cache: "no-store" }),
+  rowColors: (machineId = "local") => request(`${machinePrefix(machineId)}/sessions/row-colors`, parseSessionRowColorsSnapshot, { cache: "no-store" }),
+  setRowColor: (sessionId: string, color: string | null, machineId = "local") => request(`${machinePrefix(machineId)}/sessions/${encodeURIComponent(sessionId)}/row-color`, parseSessionRowColorEvent, { method: "PUT", body: JSON.stringify({ color }), cache: "no-store" }),
   acknowledgeUnread: (session: SessionRef, catalogId: string, throughCompletionOrder: number, machineId = "local") => {
     const body: SessionUnreadAcknowledgeRequest = { cwd: session.cwd, catalogId, throughCompletionOrder };
     return request(sessionPath(session, "unread/acknowledge", machineId), parseSessionUnreadCatalogSnapshot, { method: "POST", body: JSON.stringify(body) });

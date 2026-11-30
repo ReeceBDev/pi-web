@@ -28,6 +28,7 @@ import { SessionWorkspaceWarmer } from "./sessions/sessionWorkspaceWarmer.js";
 import { registerSessionRoutes } from "./sessions/sessionRoutes.js";
 import { SessionNotificationStore } from "./sessions/sessionNotificationStore.js";
 import { SessionArchiveStore, defaultSessionArchiveFilePath } from "./sessions/sessionArchiveStore.js";
+import { SessionRowColorStore, defaultSessionRowColorFilePath } from "./sessions/sessionRowColorStore.js";
 import { FileSessionUnreadPersistence, SessionUnreadStore, defaultSessionUnreadFilePath } from "./sessions/sessionUnreadStore.js";
 import { ProjectScopedSpawnTargetResolver } from "./sessions/spawnTargetResolver.js";
 import { ProjectService } from "./projects/projectService.js";
@@ -232,6 +233,8 @@ async function createSessionDaemonRuntime() {
         app.log.error({ err: error, operation }, "session unread persistence failed");
       },
     });
+    const rowColorStore = new SessionRowColorStore(defaultSessionRowColorFilePath(daemonEnvironment));
+    await rowColorStore.load();
     const pushStore = config.webPush === undefined ? undefined : new WebPushStore(new FileWebPushPersistence(join(piWebDataDir(daemonEnvironment), "web-push")));
     if (pushStore !== undefined) {
       try { await pushStore.load(); } catch { throw new Error("Native push state could not be loaded; inspect private state before restarting"); }
@@ -465,7 +468,7 @@ async function createSessionDaemonRuntime() {
       await stateOwnership.release();
     };
     projectLifecycle.scheduleCleanup(); // One delayed pass for existing persisted unread, if any.
-    return { eventHub, machineStatus, statusAttribution, projectLifecycle, auth, sessions, serverNotices, unreadStore, activeAgentProfile, runtimeComponent, catalogRefresher, serverPlugins, projects, workspaceProviders, pluginBackends, workspaceProviderRuntime, workspaceRemovals, pushStore, nativePush, fcmStore, fcmPush, shutdown };
+    return { eventHub, machineStatus, statusAttribution, projectLifecycle, auth, sessions, serverNotices, unreadStore, rowColorStore, activeAgentProfile, runtimeComponent, catalogRefresher, serverPlugins, projects, workspaceProviders, pluginBackends, workspaceProviderRuntime, workspaceRemovals, pushStore, nativePush, fcmStore, fcmPush, shutdown };
   } catch (error) {
     nativePush?.dispose();
     fcmPush?.dispose();
@@ -484,14 +487,14 @@ async function createSessionDaemonRuntime() {
   }
 }
 
-function registerSessionDaemonRoutes({ eventHub, machineStatus, statusAttribution, projectLifecycle, auth, sessions, serverNotices, runtimeComponent, projects, workspaceProviders, pluginBackends, workspaceProviderRuntime, workspaceRemovals, pushStore, nativePush, fcmStore, fcmPush }: SessionDaemonRuntime): void {
+function registerSessionDaemonRoutes({ eventHub, machineStatus, statusAttribution, projectLifecycle, auth, sessions, serverNotices, runtimeComponent, projects, workspaceProviders, pluginBackends, workspaceProviderRuntime, workspaceRemovals, pushStore, nativePush, fcmStore, fcmPush, rowColorStore }: SessionDaemonRuntime): void {
   if (pushStore !== undefined && nativePush !== undefined) registerWebPushRoutes(app, pushStore, nativePush);
   if (fcmStore !== undefined && fcmPush !== undefined) registerFcmRoutes(app, fcmStore, fcmPush);
   registerProjectMutationRoutes(app, projectLifecycle);
   registerMachineStatusRoutes(app, machineStatus);
   registerServerNoticeRoutes(app, serverNotices);
   registerAuthRoutes(app, auth);
-  registerSessionRoutes(app, sessions, eventHub);
+  registerSessionRoutes(app, sessions, eventHub, rowColorStore);
   registerWorkspaceCatalogRoutes(app, {
     projects,
     workspaces: workspaceProviders,

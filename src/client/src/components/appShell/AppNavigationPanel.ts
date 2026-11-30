@@ -26,6 +26,8 @@ export class AppNavigationPanel extends LitElement {
   @property({ attribute: false }) sessionStatuses: Record<string, SessionStatus> = {};
   @property({ attribute: false }) sendingPrompts: Record<string, true> = {};
   @property({ attribute: false }) unreadSessionIds: ReadonlySet<string> = new Set();
+  @property({ attribute: false }) rowColors: Record<string, string> = {};
+  @property({ attribute: false }) onSetRowColor?: (sessionId: string, color: string | undefined) => void;
   @property({ type: Boolean, reflect: true }) collapsible = false;
   @property({ type: Boolean, reflect: true }) compact = false;
   @property({ type: Boolean }) machinesCollapsed = false;
@@ -160,6 +162,8 @@ export class AppNavigationPanel extends LitElement {
         .activities=${this.sessionActivities}
         .sending=${this.sendingPrompts}
         .unreadSessionIds=${this.unreadSessionIds}
+        .rowColors=${this.rowColors}
+        .onSetRowColor=${this.onSetRowColor}
         .selected=${this.selectedSession}
         .startingCount=${this.startingSessionCount}
         .canStart=${this.canStartSession}

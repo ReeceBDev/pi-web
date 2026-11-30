@@ -23,11 +23,10 @@ const ORPHAN_PARENT_TITLE = "Parent session is not available in this workspace";
 
 /**
  * rbowen (row-marker): per-session importance marking. Tap the marker square for
- * dark red, hold it 0.5s for the full palette; tap again to clear. Client-side
- * only (localStorage), so marks are per-device and survive reloads.
+ * dark red, hold it 0.5s for the full palette; tap again to clear. Marks are
+ * daemon-owned and synced live across devices; this list renders whichever
+ * colours the app passes in and forwards taps via onSetRowColor.
  */
-const ROW_COLORS_STORAGE_KEY = "pi-web.sessionRowColors";
-export { ROW_COLORS_STORAGE_KEY };
 const ROW_MARKER_PRESS_MS = 500;
 const ROW_MARKER_DEFAULT_BG = "#5c1616";
 interface RowMarkerColor { label: string; bg: string }
@@ -41,35 +40,24 @@ const ROW_MARKER_COLORS: readonly RowMarkerColor[] = [
   { label: "Grey beige", bg: "#b5ad8a" },
 ];
 
-function loadRowColors(): Record<string, string> {
-  return rowColorsFromRaw(localStorage.getItem(ROW_COLORS_STORAGE_KEY));
-}
-
-/** Parse and sanitize persisted marks; malformed or non-string entries are dropped. */
-export function rowColorsFromRaw(raw: string | null | undefined): Record<string, string> {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw ?? "{}");
-  } catch {
-    return {};
-  }
-  if (typeof parsed !== "object" || parsed === null) return {};
-  const colors: Record<string, string> = {};
-  for (const [id, color] of Object.entries(parsed)) {
-    if (typeof color === "string") colors[id] = color;
-  }
-  return colors;
+/** Perceived luminance (0–255 scale) of a `#rrggbb` colour. */
+function rowMarkerLuminance(bg: string): number {
+  const value = Number.parseInt(bg.slice(1), 16);
+  return (((value >> 16) & 255) * 299 + ((value >> 8) & 255) * 587 + (value & 255) * 114) / 1000;
 }
 
 /** Pick black or white row text so every swatch keeps its label readable. */
 function rowMarkerFg(bg: string): string {
-  const value = Number.parseInt(bg.slice(1), 16);
-  const luminance = (((value >> 16) & 255) * 299 + ((value >> 8) & 255) * 587 + (value & 255) * 114) / 1000;
-  return luminance >= 150 ? "#1c1c1c" : "#f2f2f2";
+  return rowMarkerLuminance(bg) >= 150 ? "#1c1c1c" : "#f2f2f2";
 }
 
 function rowMarkerStyle(markerColor: string | undefined): string {
-  return markerColor === undefined ? "" : `; --row-marker-bg:${markerColor}; --row-marker-fg:${rowMarkerFg(markerColor)}`;
+  if (markerColor === undefined) return "";
+  // Light marks keep a rich navy border for contrast; dark marks glow white.
+  const light = rowMarkerLuminance(markerColor) >= 150;
+  const borderColor = light ? "#1e40af" : "rgb(255 255 255 / 0.95)";
+  const glow = light ? "none" : "0 0 6px 1px rgb(255 255 255 / 0.75)";
+  return `; --row-marker-bg:${markerColor}; --row-marker-fg:${rowMarkerFg(markerColor)}; --row-marker-border-color:${borderColor}; --row-marker-glow:${glow}`;
 }
 
 /** Fixed palette panel anchored above the marker square (user asked for above). */
@@ -138,7 +126,8 @@ export class SessionList extends LitElement implements KeyboardNavigableSection 
   @state() private archivedExpanded = false;
   @state() private selectionScopes: ReadonlySet<SessionSelectionScope> = new Set();
   @state() private selectedSessionIds: ReadonlySet<string> = new Set();
-  @state() private rowColors: Record<string, string> = loadRowColors();
+  @property({ attribute: false }) rowColors: Record<string, string> = {};
+  @property({ attribute: false }) onSetRowColor?: (sessionId: string, color: string | undefined) => void;
   @state() private openColorMenuSessionId: string | undefined;
   private colorMenuStyle = "";
   private colorPressTimer: number | undefined;
@@ -466,7 +455,7 @@ export class SessionList extends LitElement implements KeyboardNavigableSection 
     const marked = this.rowColorFor(session.id) !== undefined;
     return html`
       <button
-        class="row-color-marker"
+        class="row-color-marker ${marked ? "marked" : ""}"
         title=${marked ? "Clear task mark (hold for colors)" : "Mark task dark red (hold for colors)"}
         aria-label=${`Mark ${sessionLabel(session)}`}
         aria-pressed=${String(marked)}
@@ -526,14 +515,8 @@ export class SessionList extends LitElement implements KeyboardNavigableSection 
   }
 
   private setRowColor(sessionId: string, color: string | undefined): void {
-    const next = Object.fromEntries(Object.entries(this.rowColors).filter(([id]) => id !== sessionId));
-    if (color !== undefined) next[sessionId] = color;
-    this.rowColors = next;
-    try {
-      localStorage.setItem(ROW_COLORS_STORAGE_KEY, JSON.stringify(next));
-    } catch {
-      // Storage blocked or full: the mark still applies for this page view.
-    }
+    // The app-level controller owns the mark state (server + cache); we only report the tap.
+    this.onSetRowColor?.(sessionId, color);
   }
 
   private handleSessionKeydown(event: KeyboardEvent, session: SessionInfo, scope: SessionSelectionScope): void {
@@ -702,6 +685,8 @@ export class SessionList extends LitElement implements KeyboardNavigableSection 
     .session-checkbox { position: absolute; top: 9px; left: calc(8px + var(--depth, 0) * 16px); z-index: 2; margin: 0; }
     /* rbowen (row-marker): far-left marking square, its palette panel, and the row tint. */
     .row-color-marker { position: absolute; top: 50%; left: 2px; z-index: 3; box-sizing: border-box; width: 14px; height: 14px; min-width: 0; padding: 0; border: 1px solid rgb(0 0 0 / 0.4); border-radius: 3px; background: #5c1616; transform: translateY(-50%); cursor: pointer; touch-action: none; user-select: none; -webkit-touch-callout: none; }
+    /* An applied mark recolours the square; border/glow pick white or navy per colour (rbowen). */
+    .row-color-marker.marked { background: var(--row-marker-bg); border: 1.5px solid var(--row-marker-border-color); box-shadow: var(--row-marker-glow); }
     /* The marker square spans x=2..16; every row's text clears that lane so the box never sits on the first characters (rbowen). */
     .action-main { padding-left: calc(20px + var(--depth, 0) * 16px); }
     .color-menu-panel { position: fixed; z-index: 40; display: flex; gap: 4px; padding: 6px; border: 1px solid var(--pi-border); border-radius: 8px; background: var(--pi-surface); box-shadow: 0 6px 18px rgb(0 0 0 / 0.4); }
