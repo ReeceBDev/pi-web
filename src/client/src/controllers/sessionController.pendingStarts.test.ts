@@ -671,6 +671,33 @@ describe("SessionController pending starts", () => {
     expect(sessionIds.filter((id) => id === startedSession.id)).toHaveLength(1);
   });
 
+  it("lands relay successors live even while a pipeline pending start is open", async () => {
+    const relaySuccessor: SessionInfo = { ...oldSession, id: "relay-successor", path: "/tmp/relay-successor.jsonl" };
+    let state: AppState = { ...initialAppState(), selectedWorkspace: workspace, sessions: [] };
+    const controller = new SessionController(
+      () => state,
+      (patch) => { state = { ...state, ...patch }; },
+      () => undefined,
+      undefined,
+      { api: defaultApi, socket: new FakeSocket() },
+    );
+
+    // A "+ New Work" pipeline row stays a pending start for the whole page
+    // session: it never creates a backend session, so nothing ever resolves
+    // or fails its entry. It must not hold the created-announcement park
+    // open, or every real session.created for this workspace — a relay
+    // handoff successor, another device's new chat — parks forever and the
+    // tasks list only shows it after a manual refresh.
+    await controller.startSession({ pipeline: true, updateUrl: false });
+    expect(state.selectedSession?.id).toMatch(/^creating:/);
+
+    controller.applyGlobalEvent({ type: "session.created", session: relaySuccessor });
+
+    const sessionIds = state.sessions.map((session) => session.id);
+    expect(sessionIds.filter((id) => id === relaySuccessor.id)).toHaveLength(1);
+    expect(state.selectedSession?.id).toMatch(/^creating:/);
+  });
+
   it("keeps a selected session in the list across refreshes even while a stale announcement park targets it", async () => {
     const storage = new MemoryStorage();
     Object.defineProperty(globalThis, "localStorage", { value: storage, configurable: true });

@@ -2454,7 +2454,15 @@ export class SessionController {
     // announcement park open — that gate keeps parked sessions out of every
     // refresh, so a leaked discarded entry here strips open chats from the
     // list for the rest of the page session.
-    return Array.from(this.pendingSessionStarts.values()).some((pending) => pending.cwd === cwd && pending.machineId === machineId && !pending.discarded);
+    // A pipeline start never creates a backend session (its row id is client-
+    // fabricated and the run launches over /api/pipeline-runs), so no
+    // session.created broadcast can ever belong to one. It stays in the map
+    // for the whole page session — including restored rows after a reload —
+    // so letting it hold this gate open parked every real created
+    // announcement for the workspace until the page died: relay successors
+    // and other-device sessions only appeared after a manual refresh
+    // (created-suppressed vanish-diag evidence 2026-11-30..12-02).
+    return Array.from(this.pendingSessionStarts.values()).some((pending) => pending.cwd === cwd && pending.machineId === machineId && !pending.discarded && pending.pipeline !== true);
   }
 
   private isSuppressedCreatedSession(session: SessionInfo, machineId: string): boolean {
