@@ -24,9 +24,7 @@ function mergeReplyFollowups(messages: unknown[]): unknown[] {
       const prevPart = lastAssistantTextPart(prev);
       if (prevPart !== undefined) {
         const existing = prevPart.text;
-        const merged = existing.trimEnd().endsWith(replyText.trim())
-          ? existing
-          : `${existing}\n\n${replyText}`;
+        const merged = replyRepeatsChatText(existing, replyText) ? existing : `${existing}\n\n${replyText}`;
         result[result.length - 1] = replaceLastTextPart(prev, merged);
         continue;
       }
@@ -287,9 +285,11 @@ function normalizeContent(content: unknown, message: unknown): ChatPart[] {
       if (toolName === "reply_to_user") {
         const replyText = getString(args, "text");
         // The bounce nudge makes the model re-deliver its chat sentence through
-        // the tool; repeating the message's own text must not double it.
+        // the tool; repeating the message's own text must not double it. A
+        // re-worded repeat (markdown and notation cleaned up for the plain
+        // channel) is the same reply said twice and must not double either.
         if (replyText !== undefined && replyText !== "") {
-          if (emittedText.trimEnd().endsWith(replyText.trim())) return [];
+          if (replyRepeatsChatText(emittedText, replyText)) return [];
           return [{ type: "text", text: replyText }];
         }
       }
@@ -300,6 +300,49 @@ function normalizeContent(content: unknown, message: unknown): ChatPart[] {
   }).map((part) => part.type === "text" && getString(message, "role") === "toolResult"
     ? toolResultPartFromText(part.text, message)
     : part);
+}
+
+/**
+ * True when replyText is the message's own text said again: an exact tail
+ * repeat (the enforcement bounce) or a re-worded repeat (the model cleaned up
+ * markdown and notation before sending the reply through the tool). Either
+ * way one copy must render, and the already-emitted chat text is the one that
+ * stays.
+ */
+function replyRepeatsChatText(chatText: string, replyText: string): boolean {
+  const reply = replyText.trim();
+  if (reply === "" || chatText.trim() === "") return false;
+
+  if (chatText.trimEnd().endsWith(reply)) return true;
+
+  return isNearDuplicate(chatText, replyText);
+}
+
+/**
+ * Near-duplicate by word-set overlap: markdown and notation differences
+ * (backticks, arrows, subset signs) survive the exact-suffix check, so the
+ * comparison runs on words with punctuation stripped; two tellings of the
+ * same reply share most of their words, two different texts do not.
+ */
+function isNearDuplicate(chatText: string, replyText: string): boolean {
+  const chatWords = words(chatText);
+  const replyWords = words(replyText);
+  if (chatWords.length === 0 || replyWords.length === 0) return false;
+
+  // A length gap of half or more is a different text; the set work is not worth it.
+  if (Math.min(chatWords.length, replyWords.length) * 2 < Math.max(chatWords.length, replyWords.length)) return false;
+
+  const chatSet = new Set(chatWords);
+  const replySet = new Set(replyWords);
+  let shared = 0;
+  for (const word of chatSet) if (replySet.has(word)) shared += 1;
+
+  return shared / Math.max(chatSet.size, replySet.size) >= 0.7;
+}
+
+/** Lowercase words with punctuation and notation stripped. */
+function words(text: string): string[] {
+  return text.toLowerCase().replace(/[^a-z0-9]+/g, " ").split(" ").filter((word) => word !== "");
 }
 
 function normalizeImage(part: unknown): ChatPart[] {
