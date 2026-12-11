@@ -336,6 +336,24 @@ describe("reply_to_user chat rendering", () => {
     ]);
   });
 
+  it("skips a same-message reply that re-words the message's own text", () => {
+    expect(normalizeMessages([
+      { role: "assistant", content: [{ type: "text", text: "The gate holds every declared feature inside some `criterion`'s statement (normalized containment)." }, { ...replyCall, arguments: { output: "plaintext", text: "The gate holds every declared feature inside some criterion statement (normalized containment)." } }] },
+      replyResult,
+    ])).toEqual([
+      { role: "assistant", parts: [{ type: "text", text: "The gate holds every declared feature inside some `criterion`'s statement (normalized containment)." }] },
+    ]);
+  });
+
+  it("still appends a same-message reply that is a different text", () => {
+    expect(normalizeMessages([
+      { role: "assistant", content: [{ type: "text", text: "Checked the registry store: it holds the digests." }, replyCall] },
+      replyResult,
+    ])).toEqual([
+      { role: "assistant", parts: [{ type: "text", text: "Checked the registry store: it holds the digests." }, { type: "text", text: "5 + 5 is 10." }] },
+    ]);
+  });
+
   it("folds a reply-only follow-up message into the preceding assistant text", () => {
     expect(normalizeMessages([
       { role: "assistant", content: [{ type: "text", text: "Working on it." }] },
@@ -353,6 +371,16 @@ describe("reply_to_user chat rendering", () => {
       replyResult,
     ])).toEqual([
       { role: "assistant", parts: [{ type: "text", text: "Answer: 5 + 5 is 10." }] },
+    ]);
+  });
+
+  it("skips the fold when the reply re-words the preceding text", () => {
+    expect(normalizeMessages([
+      { role: "assistant", content: [{ type: "text", text: "The gate holds every declared feature inside some `criterion`'s statement (normalized containment)." }] },
+      { role: "assistant", content: [{ ...replyCall, arguments: { output: "plaintext", text: "The gate holds every declared feature inside some criterion statement (normalized containment)." } }] },
+      replyResult,
+    ])).toEqual([
+      { role: "assistant", parts: [{ type: "text", text: "The gate holds every declared feature inside some `criterion`'s statement (normalized containment)." }] },
     ]);
   });
 
