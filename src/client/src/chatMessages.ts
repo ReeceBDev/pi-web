@@ -4,7 +4,82 @@ import { isSessionMediaId } from "../../shared/sessionMedia";
 import type { ChatLine, ChatPart, ToolExecutionPart, ToolPreview } from "./components/shared";
 
 export function normalizeMessages(messages: unknown[]): ChatLine[] {
-  return coalesceToolExecutions(messages.flatMap(normalizeMessage)).filter((message) => message.parts.length > 0);
+  return coalesceToolExecutions(mergeReplyFollowups(messages).flatMap(normalizeMessage)).filter((message) => message.parts.length > 0);
+}
+
+/**
+ * Fold reply_to_user follow-up messages into the plain text the model wrote
+ * just before them, so the reply reads as one chat message. When the model
+ * answers only through reply_to_user (no preceding text), the call's text
+ * simply becomes the message through normalizeContent. When the preceding
+ * assistant text already ends with the reply text (the enforcement-bounce
+ * repeat), the duplicate append is skipped and only the follow-up is dropped.
+ */
+function mergeReplyFollowups(messages: unknown[]): unknown[] {
+  const result: unknown[] = [];
+  for (const message of messages) {
+    const replyText = replyOnlyAssistantText(message);
+    if (replyText !== undefined) {
+      const prev = result.at(-1);
+      const prevPart = lastAssistantTextPart(prev);
+      if (prevPart !== undefined) {
+        const existing = prevPart.text;
+        const merged = existing.trimEnd().endsWith(replyText.trim())
+          ? existing
+          : `${existing}\n\n${replyText}`;
+        result[result.length - 1] = replaceLastTextPart(prev, merged);
+        continue;
+      }
+    }
+    result.push(message);
+  }
+  return result;
+}
+
+/** The reply text carried by an assistant message that answered only through reply_to_user, or undefined. */
+function replyOnlyAssistantText(message: unknown): string | undefined {
+  if (getString(message, "role") !== "assistant") return undefined;
+  const content = getProperty(message, "content");
+  if (!Array.isArray(content)) return undefined;
+  let replyText: string | undefined;
+  for (const part of content) {
+    if (!isRecord(part)) continue;
+    if (getString(part, "type") === "text" && (getString(part, "text") ?? "").trim() !== "") return undefined;
+    if (getString(part, "type") === "toolCall" && getString(part, "name") === "reply_to_user") {
+      const text = getString(getProperty(part, "arguments"), "text");
+      if (text !== undefined && text.trim() !== "") replyText = text;
+    }
+  }
+  return replyText;
+}
+
+function lastAssistantTextPart(message: unknown): { type: "text"; text: string } | undefined {
+  if (getString(message, "role") !== "assistant") return undefined;
+  const content = getProperty(message, "content");
+  if (!Array.isArray(content)) return undefined;
+  for (let index = content.length - 1; index >= 0; index--) {
+    const part: unknown = content[index];
+    if (isRecord(part) && getString(part, "type") === "text") {
+      const text = getString(part, "text");
+      if (text !== undefined && text !== "") return { type: "text", text };
+    }
+  }
+  return undefined;
+}
+
+function replaceLastTextPart(message: unknown, text: string): unknown {
+  const rawContent = getProperty(message, "content");
+  if (!Array.isArray(rawContent)) return message;
+  const content: unknown[] = Array.from(rawContent);
+  for (let index = content.length - 1; index >= 0; index--) {
+    const part = content[index];
+    if (isRecord(part) && getString(part, "type") === "text") {
+      content[index] = { ...part, text };
+      if (isRecord(message)) return { ...message, content };
+      return message;
+    }
+  }
+  return message;
 }
 
 export function textMessage(role: ChatLine["role"], text: string): ChatLine {
@@ -51,6 +126,14 @@ export function appendThinking(messages: ChatLine[], text: string): ChatLine[] {
 }
 
 export function normalizeMessage(message: unknown): ChatLine[] {
+  // A successful reply_to_user result says only "Reply delivered."; its text
+  // already renders as the assistant's chat message, so the row is noise.
+  // Failures stay visible.
+  if (getString(message, "role") === "toolResult"
+    && getString(message, "toolName") === "reply_to_user"
+    && getBoolean(message, "isError") !== true) {
+    return [];
+  }
   if (isChatLine(message)) {
     if (!message.parts.some((part) => getString(part, "type") === "image")) return [message];
     return [{ ...message, parts: message.parts.flatMap((part) => getString(part, "type") === "image" ? normalizeImage(part) : [part]) }];
@@ -194,6 +277,13 @@ function normalizeContent(content: unknown, message: unknown): ChatPart[] {
       const toolCallId = getString(part, "id");
       const skillRead = toolName === "read" ? parseSkillReadPath(getString(args, "path")) : undefined;
       if (skillRead !== undefined) return [{ type: "skillRead", ...skillRead, ...(toolCallId === undefined ? {} : { toolCallId }) }];
+      // The reply tool's text IS the chat message: render it as message text
+      // (after any text the model wrote in the same message; when the message
+      // text is empty this replaces it outright) instead of a tool card.
+      if (toolName === "reply_to_user") {
+        const replyText = getString(args, "text");
+        if (replyText !== undefined && replyText !== "") return [{ type: "text", text: replyText }];
+      }
       return [{ type: "toolCall", ...(toolCallId === undefined ? {} : { toolCallId }), toolName, summary: summarizeArgs(args), ...(args === undefined ? {} : { args }) }];
     }
     if (type === "image") return normalizeImage(part);

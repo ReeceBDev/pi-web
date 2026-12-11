@@ -598,4 +598,31 @@ describe("applyTranscriptEvent", () => {
       { ...textMessage("user", "sent prompt"), meta: { timestamp: "2026-05-09T12:00:00.000Z" } },
     ]);
   });
+
+  it("creates no card for a delivered reply and shows its text with the assistant message", () => {
+    const replyCall = { type: "toolCall", id: "reply-1", name: "reply_to_user", arguments: { output: "plaintext", text: "5 + 5 is 10." } };
+    let messages: ChatLine[] = [];
+
+    messages = applyTranscriptEvent(messages, { type: "assistant.delta", text: "Working on it." }) ?? messages;
+    messages = applyTranscriptEvent(messages, { type: "tool.start", toolName: "reply_to_user", toolCallId: "reply-1", summary: "", args: { output: "plaintext", text: "5 + 5 is 10." } }) ?? messages;
+    expect(messages.filter((line) => line.role === "tool")).toEqual([]);
+
+    messages = applyTranscriptEvent(messages, { type: "tool.end", toolName: "reply_to_user", toolCallId: "reply-1", text: "Reply delivered.", content: [{ type: "text", text: "Reply delivered." }], isError: false }) ?? messages;
+    expect(messages.filter((line) => line.role === "tool")).toEqual([]);
+
+    messages = applyTranscriptEvent(messages, { type: "message.end", message: { role: "assistant", content: [{ type: "text", text: "Working on it." }, replyCall] } }) ?? messages;
+    expect(messages).toEqual([
+      { role: "assistant", parts: [{ type: "text", text: "Working on it." }, { type: "text", text: "5 + 5 is 10." }] },
+    ]);
+  });
+
+  it("creates an error card when the reply tool fails", () => {
+    let messages: ChatLine[] = [];
+
+    messages = applyTranscriptEvent(messages, { type: "tool.end", toolName: "reply_to_user", toolCallId: "reply-1", text: "rejected", content: [{ type: "text", text: "rejected" }], isError: true }) ?? messages;
+
+    expect(messages).toEqual([
+      { role: "tool", parts: [{ type: "toolExecution", toolCallId: "reply-1", toolName: "reply_to_user", summary: "0: object", status: "error", resultText: "rejected", content: [{ type: "text", text: "rejected" }] }] },
+    ]);
+  });
 });

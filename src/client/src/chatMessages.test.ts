@@ -304,3 +304,66 @@ describe("appendThinking", () => {
     ]);
   });
 });
+
+describe("reply_to_user chat rendering", () => {
+  const replyCall = { type: "toolCall", id: "reply-1", name: "reply_to_user", arguments: { output: "plaintext", text: "5 + 5 is 10." } };
+  const replyResult = { role: "toolResult", toolCallId: "reply-1", toolName: "reply_to_user", content: [{ type: "text", text: "Reply delivered." }], isError: false };
+
+  it("renders the reply tool call as message text after any text in the same message and drops the result row", () => {
+    expect(normalizeMessages([
+      { role: "assistant", content: [{ type: "text", text: "Working on it." }, replyCall] },
+      replyResult,
+    ])).toEqual([
+      { role: "assistant", parts: [{ type: "text", text: "Working on it." }, { type: "text", text: "5 + 5 is 10." }] },
+    ]);
+  });
+
+  it("renders the reply text as the whole message when the assistant wrote no text", () => {
+    expect(normalizeMessages([
+      { role: "assistant", content: [replyCall] },
+      replyResult,
+    ])).toEqual([
+      { role: "assistant", parts: [{ type: "text", text: "5 + 5 is 10." }] },
+    ]);
+  });
+
+  it("folds a reply-only follow-up message into the preceding assistant text", () => {
+    expect(normalizeMessages([
+      { role: "assistant", content: [{ type: "text", text: "Working on it." }] },
+      { role: "assistant", content: [replyCall] },
+      replyResult,
+    ])).toEqual([
+      { role: "assistant", parts: [{ type: "text", text: "Working on it.\n\n5 + 5 is 10." }] },
+    ]);
+  });
+
+  it("skips the fold when the preceding text already ends with the reply", () => {
+    expect(normalizeMessages([
+      { role: "assistant", content: [{ type: "text", text: "Answer: 5 + 5 is 10." }] },
+      { role: "assistant", content: [replyCall] },
+      replyResult,
+    ])).toEqual([
+      { role: "assistant", parts: [{ type: "text", text: "Answer: 5 + 5 is 10." }] },
+    ]);
+  });
+
+  it("keeps a failed reply result visible as an error card", () => {
+    expect(normalizeMessages([
+      { role: "assistant", content: [replyCall] },
+      { ...replyResult, isError: true, content: [{ type: "text", text: "reply_to_user rejected: text was empty." }] },
+    ])).toEqual([
+      { role: "assistant", parts: [{ type: "text", text: "5 + 5 is 10." }] },
+      {
+        role: "tool",
+        parts: [{
+          type: "toolResult",
+          isError: true,
+          text: "reply_to_user rejected: text was empty.",
+          content: [{ type: "text", text: "reply_to_user rejected: text was empty." }],
+          toolCallId: "reply-1",
+          toolName: "reply_to_user",
+        }],
+      },
+    ]);
+  });
+});
