@@ -117,6 +117,10 @@ function parseSkillReadPath(path: string | undefined): { name: string; path: str
 }
 
 function appendToolExecutionStart(messages: ChatLine[], event: Extract<SessionUiEvent, { type: "tool.start" }>): ChatLine[] {
+  // The reply tool's text IS the chat message: it renders as assistant text,
+  // so a running card for it is pure noise.
+  if (event.toolName === "reply_to_user") return messages;
+
   const skillRead = event.toolName === "read" ? parseSkillReadPath(getString(event.args, "path")) : undefined;
   if (skillRead !== undefined) {
     return appendLine(messages, { role: "skill", parts: [{ type: "skillRead", ...skillRead, ...(event.toolCallId === "" ? {} : { toolCallId: event.toolCallId }) }] });
@@ -146,6 +150,10 @@ function mergeToolExecutionUpdate(part: ToolExecutionPart, event: Extract<Sessio
 }
 
 function finalizeToolExecution(messages: ChatLine[], result: ToolResultUpdate): ChatLine[] {
+  // A delivered reply already renders as the assistant's chat message, so its
+  // result must not surface as a tool card. Failures stay visible.
+  if (result.toolName === "reply_to_user" && !result.isError) return messages;
+
   const { toolCallId, toolName, text, isError, content, details, presentation } = result;
   const updated = updateToolExecution(messages, toolCallId, (part) => {
     const preview = previewFromDetails(details) ?? part.preview;
