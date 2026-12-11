@@ -261,12 +261,16 @@ function normalizeContent(content: unknown, message: unknown): ChatPart[] {
   }
   if (!Array.isArray(content)) return objectFallback(content);
 
+  let emittedText = "";
   return content.flatMap((part): ChatPart[] => {
     const type = getString(part, "type");
     const text = getString(part, "text");
     const displayText = getString(part, "displayText");
     const display = displayText === undefined ? {} : { displayText };
-    if (type === "text") return text !== undefined && text !== "" ? [{ type: "text", text, ...display }] : [];
+    if (type === "text") {
+      if (text !== undefined && text !== "") emittedText += text;
+      return text !== undefined && text !== "" ? [{ type: "text", text, ...display }] : [];
+    }
     if (type === "thinking") {
       const thinking = getString(part, "thinking") ?? text;
       return thinking !== undefined && thinking !== "" ? [{ type: "thinking", text: thinking, ...display }] : [];
@@ -282,7 +286,12 @@ function normalizeContent(content: unknown, message: unknown): ChatPart[] {
       // text is empty this replaces it outright) instead of a tool card.
       if (toolName === "reply_to_user") {
         const replyText = getString(args, "text");
-        if (replyText !== undefined && replyText !== "") return [{ type: "text", text: replyText }];
+        // The bounce nudge makes the model re-deliver its chat sentence through
+        // the tool; repeating the message's own text must not double it.
+        if (replyText !== undefined && replyText !== "") {
+          if (emittedText.trimEnd().endsWith(replyText.trim())) return [];
+          return [{ type: "text", text: replyText }];
+        }
       }
       return [{ type: "toolCall", ...(toolCallId === undefined ? {} : { toolCallId }), toolName, summary: summarizeArgs(args), ...(args === undefined ? {} : { args }) }];
     }

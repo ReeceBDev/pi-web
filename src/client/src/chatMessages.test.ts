@@ -327,6 +327,15 @@ describe("reply_to_user chat rendering", () => {
     ]);
   });
 
+  it("skips a same-message reply that repeats the message's own text", () => {
+    expect(normalizeMessages([
+      { role: "assistant", content: [{ type: "text", text: "5 + 5 is 10." }, replyCall] },
+      replyResult,
+    ])).toEqual([
+      { role: "assistant", parts: [{ type: "text", text: "5 + 5 is 10." }] },
+    ]);
+  });
+
   it("folds a reply-only follow-up message into the preceding assistant text", () => {
     expect(normalizeMessages([
       { role: "assistant", content: [{ type: "text", text: "Working on it." }] },
