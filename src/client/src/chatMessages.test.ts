@@ -336,24 +336,6 @@ describe("reply_to_user chat rendering", () => {
     ]);
   });
 
-  it("skips a same-message reply that re-words the message's own text", () => {
-    expect(normalizeMessages([
-      { role: "assistant", content: [{ type: "text", text: "The gate holds every declared feature inside some `criterion`'s statement (normalized containment)." }, { ...replyCall, arguments: { output: "plaintext", text: "The gate holds every declared feature inside some criterion statement (normalized containment)." } }] },
-      replyResult,
-    ])).toEqual([
-      { role: "assistant", parts: [{ type: "text", text: "The gate holds every declared feature inside some `criterion`'s statement (normalized containment)." }] },
-    ]);
-  });
-
-  it("still appends a same-message reply that is a different text", () => {
-    expect(normalizeMessages([
-      { role: "assistant", content: [{ type: "text", text: "Checked the registry store: it holds the digests." }, replyCall] },
-      replyResult,
-    ])).toEqual([
-      { role: "assistant", parts: [{ type: "text", text: "Checked the registry store: it holds the digests." }, { type: "text", text: "5 + 5 is 10." }] },
-    ]);
-  });
-
   it("folds a reply-only follow-up message into the preceding assistant text", () => {
     expect(normalizeMessages([
       { role: "assistant", content: [{ type: "text", text: "Working on it." }] },
@@ -374,16 +356,6 @@ describe("reply_to_user chat rendering", () => {
     ]);
   });
 
-  it("skips the fold when the reply re-words the preceding text", () => {
-    expect(normalizeMessages([
-      { role: "assistant", content: [{ type: "text", text: "The gate holds every declared feature inside some `criterion`'s statement (normalized containment)." }] },
-      { role: "assistant", content: [{ ...replyCall, arguments: { output: "plaintext", text: "The gate holds every declared feature inside some criterion statement (normalized containment)." } }] },
-      replyResult,
-    ])).toEqual([
-      { role: "assistant", parts: [{ type: "text", text: "The gate holds every declared feature inside some `criterion`'s statement (normalized containment)." }] },
-    ]);
-  });
-
   it("keeps a failed reply result visible as an error card", () => {
     expect(normalizeMessages([
       { role: "assistant", content: [replyCall] },
@@ -401,6 +373,47 @@ describe("reply_to_user chat rendering", () => {
           toolName: "reply_to_user",
         }],
       },
+    ]);
+  });
+
+  it("renders the five-key reply schema as the composed chat message, dropping none lines", () => {
+    const call = { type: "toolCall", id: "reply-2", name: "reply_to_user", arguments: { output: "plaintext", summary: "Done.", problems: "none", remaining: "- run tests\n\n- deploy", "things we missed": "none" } };
+    expect(normalizeMessages([
+      { role: "assistant", content: [call] },
+      { ...replyResult, toolCallId: "reply-2" },
+    ])).toEqual([
+      { role: "assistant", parts: [{ type: "text", text: "Done.\n\nRemaining:\n- run tests\n- deploy" }] },
+    ]);
+  });
+
+  it("renders all three five-key sections when present", () => {
+    const call = { type: "toolCall", id: "reply-3", name: "reply_to_user", arguments: { output: "plaintext", summary: "Shipped.", problems: "gateway cached the old bundle", remaining: "none", "things we missed": "the staging check" } };
+    expect(normalizeMessages([
+      { role: "assistant", content: [call] },
+      { ...replyResult, toolCallId: "reply-3" },
+    ])).toEqual([
+      { role: "assistant", parts: [{ type: "text", text: "Shipped.\n\nProblems:\n- gateway cached the old bundle\n\nThings we missed:\n- the staging check" }] },
+    ]);
+  });
+
+  it("folds a five-key follow-up into the preceding assistant text", () => {
+    const call = { type: "toolCall", id: "reply-4", name: "reply_to_user", arguments: { output: "plaintext", summary: "Deployed.", problems: "none", remaining: "none", "things we missed": "none" } };
+    expect(normalizeMessages([
+      { role: "assistant", content: [{ type: "text", text: "Working on it." }] },
+      { role: "assistant", content: [call] },
+      { ...replyResult, toolCallId: "reply-4" },
+    ])).toEqual([
+      { role: "assistant", parts: [{ type: "text", text: "Working on it.\n\nDeployed." }] },
+    ]);
+  });
+
+  it("skips a same-message five-key reply whose composed text repeats the message's own text", () => {
+    const call = { type: "toolCall", id: "reply-5", name: "reply_to_user", arguments: { output: "plaintext", summary: "5 + 5 is 10.", problems: "none", remaining: "none", "things we missed": "none" } };
+    expect(normalizeMessages([
+      { role: "assistant", content: [{ type: "text", text: "5 + 5 is 10." }, call] },
+      { ...replyResult, toolCallId: "reply-5" },
+    ])).toEqual([
+      { role: "assistant", parts: [{ type: "text", text: "5 + 5 is 10." }] },
     ]);
   });
 });
