@@ -49,7 +49,7 @@ function replyTextFromArgs(args: unknown): string | undefined {
   if (summary === "" || summary.toLowerCase() === "none") return undefined;
   const section = (header: string, key: string): string[] => {
     const lines = (getString(args, key) ?? "").split("\n").map((line) => line.replace(/^[-*\s]+/, "").trim()).filter((line) => line !== "" && line.toLowerCase() !== "none");
-    return lines.length > 0 ? ["", header, ...lines.map((line) => `- ${line}`)] : [];
+    return lines.length > 0 ? ["", `**${header}**`, ...lines.map((line) => `- ${line}`)] : [];
   };
   return [summary, ...section("Problems:", "problems"), ...section("Remaining:", "remaining"), ...section("Things we missed:", "things we missed")].join("\n");
 }

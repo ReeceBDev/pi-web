@@ -382,7 +382,7 @@ describe("reply_to_user chat rendering", () => {
       { role: "assistant", content: [call] },
       { ...replyResult, toolCallId: "reply-2" },
     ])).toEqual([
-      { role: "assistant", parts: [{ type: "text", text: "Done.\n\nRemaining:\n- run tests\n- deploy" }] },
+      { role: "assistant", parts: [{ type: "text", text: "Done.\n\n**Remaining:**\n- run tests\n- deploy" }] },
     ]);
   });
 
@@ -392,7 +392,7 @@ describe("reply_to_user chat rendering", () => {
       { role: "assistant", content: [call] },
       { ...replyResult, toolCallId: "reply-3" },
     ])).toEqual([
-      { role: "assistant", parts: [{ type: "text", text: "Shipped.\n\nProblems:\n- gateway cached the old bundle\n\nThings we missed:\n- the staging check" }] },
+      { role: "assistant", parts: [{ type: "text", text: "Shipped.\n\n**Problems:**\n- gateway cached the old bundle\n\n**Things we missed:**\n- the staging check" }] },
     ]);
   });
 
