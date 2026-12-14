@@ -1,5 +1,5 @@
 import type { FastifyInstance, FastifyReply } from "fastify";
-import { ASK_USER_ID_MAX_LENGTH, ASK_USER_OPTION_LIMIT, ASK_USER_OTHER_TEXT_MAX_LENGTH, ASK_USER_QUESTION_LIMIT, EXTENSION_DIALOG_ID_MAX_LENGTH, EXTENSION_DIALOG_INPUT_MAX_LENGTH, SESSION_TREE_CUSTOM_INSTRUCTIONS_MAX_LENGTH, SESSION_UNREAD_CATALOG_ID_MAX_LENGTH, SESSION_UNREAD_CWD_MAX_LENGTH, SESSION_UNREAD_SESSION_ID_MAX_LENGTH, type AskUserAnswer, type AskUserSubmission, type ExtensionDialogAnswerRequest, type ExtensionDialogCancelRequest, type SessionBulkMutationRequest, type SessionBulkMutationRef, type SessionCleanupRequest, type SessionModelScopeMode, type SessionTreeForkRequest, type SessionTreeNavigateRequest, type SessionTreeSummaryChoice, type SessionUnreadAcknowledgeRequest } from "../../shared/apiTypes.js";
+import { ASK_USER_ID_MAX_LENGTH, ASK_USER_OPTION_LIMIT, ASK_USER_OTHER_TEXT_MAX_LENGTH, ASK_USER_QUESTION_LIMIT, EXTENSION_DIALOG_ID_MAX_LENGTH, EXTENSION_DIALOG_INPUT_MAX_LENGTH, SESSION_TREE_CUSTOM_INSTRUCTIONS_MAX_LENGTH, SESSION_UNREAD_CATALOG_ID_MAX_LENGTH, SESSION_UNREAD_CWD_MAX_LENGTH, SESSION_UNREAD_SESSION_ID_MAX_LENGTH, type AskUserAnswer, type AskUserSubmission, type ExtensionDialogAnswerRequest, type ExtensionDialogCancelRequest, type SessionBulkMutationRequest, type SessionBulkMutationRef, type SessionCleanupRequest, type SessionModelScopeMode, type SessionTreeForkRequest, type SessionTreeNavigateRequest, type SessionTreeSummaryChoice, type SessionUnreadAcknowledgeRequest, type SessionRowColorEvent } from "../../shared/apiTypes.js";
 import { parseSessionDefaultsUpdate } from "../../shared/sessionDefaults.js";
 import { projectBrowserMessageResponse, projectBrowserStreamSnapshot, projectBrowserTranscriptSnapshot, type BrowserImageProjector } from "../browserMessageProjection.js";
 import { isSessionMediaId, SESSION_MEDIA_MODE } from "../../shared/sessionMedia.js";
@@ -8,6 +8,7 @@ import { normalizeRequestCwd } from "../workingDirectory.js";
 import type { SessionEventHub } from "../realtime/sessionEventHub.js";
 import type { SessionRouteRef, SessionRouteService } from "./sessionService.js";
 import { normalizeSessionCleanupRequest } from "./sessionCleanup.js";
+import { isRowColorHex, isRowColorSessionId, type SessionRowColorStore } from "./sessionRowColorStore.js";
 
 interface SessionQuery {
   cwd?: string;
@@ -37,7 +38,7 @@ const MAX_NOTIFICATION_CWD_LENGTH = 32 * 1024;
 const MAX_NOTIFICATION_DAEMON_ID_LENGTH = 512;
 const MAX_NOTIFICATION_ID_LENGTH = 1024;
 
-export function registerSessionRoutes(app: FastifyInstance, sessions: SessionRouteService, eventHub: SessionEventHub, prefix = ""): void {
+export function registerSessionRoutes(app: FastifyInstance, sessions: SessionRouteService, eventHub: SessionEventHub, rowColors?: SessionRowColorStore, prefix = ""): void {
   app.get<{ Querystring: SessionQuery }>(`${prefix}/sessions`, async (request, reply) => {
     if (request.query.cwd === undefined || request.query.cwd === "") return reply.code(400).send({ error: "cwd query parameter is required" });
     try {
@@ -71,6 +72,41 @@ export function registerSessionRoutes(app: FastifyInstance, sessions: SessionRou
   app.get(`${prefix}/sessions/unread`, async (_request, reply) => {
     try {
       return await sessions.unreadCatalog();
+    } catch (error) {
+      return reply.code(503).send({ error: errorMessage(error) });
+    }
+  });
+
+  /**
+   * rbowen (row-marker): the mark map lives daemon-side so every device sees the
+   * same marks; the browser caches it for instant render and applies live
+   * `sessions.rowColor` events on top.
+   */
+  app.get(`${prefix}/sessions/row-colors`, async (_request, reply) => {
+    if (rowColors === undefined) return reply.code(503).send({ error: "Row marks are not available" });
+    try {
+      return { colors: await Promise.resolve(rowColors.snapshot()) };
+    } catch (error) {
+      return reply.code(503).send({ error: errorMessage(error) });
+    }
+  });
+
+  app.put<{ Params: { sessionId: string }; Body: Record<string, unknown> | undefined }>(`${prefix}/sessions/:sessionId/row-color`, async (request, reply) => {
+    let sessionId: string;
+    let color: string | undefined;
+    try {
+      const body = optionalRecord(request.body);
+      sessionId = requireRowColorSessionId(request.params.sessionId);
+      color = body["color"] === undefined || body["color"] === null ? undefined : parseRowColor(body["color"]);
+    } catch (error) {
+      return reply.code(400).send({ error: errorMessage(error) });
+    }
+    if (rowColors === undefined) return reply.code(503).send({ error: "Row marks are not available" });
+    try {
+      const applied = await rowColors.set(sessionId, color);
+      const event: SessionRowColorEvent = { type: "sessions.rowColor", sessionId, color: applied };
+      eventHub.publishGlobal(event);
+      return event;
     } catch (error) {
       return reply.code(503).send({ error: errorMessage(error) });
     }
@@ -740,6 +776,17 @@ function requireNonEmptyBoundedString(value: unknown, field: string, maxLength: 
   if (typeof value !== "string") throw new Error(`${field} field must be a string`);
   if (value === "") throw new Error(`${field} field must not be empty`);
   if (value.length > maxLength) throw new Error(`${field} field is too long`);
+  return value;
+}
+
+/** Row-mark params are strict before they can touch the store. */
+function requireRowColorSessionId(value: unknown): string {
+  if (!isRowColorSessionId(value)) throw new Error("sessionId must be a non-empty id of at most 512 characters");
+  return value;
+}
+
+function parseRowColor(value: unknown): string {
+  if (!isRowColorHex(value)) throw new Error("color must be a #rrggbb hex value");
   return value;
 }
 

@@ -1,8 +1,10 @@
+import type { PipelineApprovalBinding, PipelineRevisionFeedback } from "../../../shared/pipelineApproval";
 import { parseSessionDefaults } from "../../../shared/sessionDefaults";
 import type { SessionDefaultsUpdate } from "../../../shared/apiTypes";
 import type { AskUserSubmission, DeleteWorkspaceFileResponse, ExtensionDialogAnswer, FileSuggestion, MoveWorkspaceFileOptions, PiPackageInstallRequest, PiPackageRemoveRequest, PiPackageScope, PiPackageUpdateRequest, PiWebConfigValues, PromptAttachment, ServerNoticeDismissRequest, SessionBulkMutationRef, SessionCleanupRequest, SessionModelScopeMode, SessionNotificationDismissThrough, SessionRef, SessionTreeForkRequest, SessionTreeForkResult, SessionTreeNavigateRequest, SessionUnreadAcknowledgeRequest, WorkspaceRemovalRequest, WriteWorkspaceFileOptions } from "../../../shared/apiTypes";
 import { resolveAppUrl } from "../appUrl";
 import { request } from "./http";
+import { serverPipelineRows } from "../pipelineRunCatalog";
 import {
   arrayOf,
   parseAborted,
@@ -52,6 +54,8 @@ import {
   parseSessionNotificationInboxSnapshot,
   parseServerNoticeSnapshot,
   parseSessionStatus,
+  parseSessionRowColorEvent,
+  parseSessionRowColorsSnapshot,
   parseSessionUnreadCatalogSnapshot,
   parseSessionStreamSnapshot,
   parseSessionTranscriptSnapshot,
@@ -237,12 +241,19 @@ export const workspacesApi = {
 };
 
 export const sessionsApi = {
-  sessions: (cwd: string, machineId = "local", options?: { signal?: AbortSignal }) => request(
-    `${machinePrefix(machineId)}/sessions?cwd=${encodeURIComponent(cwd)}`,
-    arrayOf(parseSessionInfo),
-    options?.signal === undefined ? undefined : { signal: options.signal },
-  ),
+  sessions: async (cwd: string, machineId = "local", options?: { signal?: AbortSignal }) => {
+    const init = options?.signal === undefined ? undefined : { signal: options.signal };
+    const listed = request(`${machinePrefix(machineId)}/sessions?cwd=${encodeURIComponent(cwd)}`, arrayOf(parseSessionInfo), init);
+    if (machineId !== "local") return listed;
+    const catalog = request("api/pipeline-chats?" + new URLSearchParams({ cwd }).toString(), data => serverPipelineRows(data, cwd), init)
+      .catch(() => []); // An older or offline web process can still serve the existing session list.
+    const [sessions, runs] = await Promise.all([listed, catalog]);
+    const ids = new Set(sessions.map(session => session.id));
+    return [...runs.filter(run => !ids.has(run.id)), ...sessions];
+  },
   unreadCatalog: (machineId = "local") => request(`${machinePrefix(machineId)}/sessions/unread`, parseSessionUnreadCatalogSnapshot, { cache: "no-store" }),
+  rowColors: (machineId = "local") => request(`${machinePrefix(machineId)}/sessions/row-colors`, parseSessionRowColorsSnapshot, { cache: "no-store" }),
+  setRowColor: (sessionId: string, color: string | null, machineId = "local") => request(`${machinePrefix(machineId)}/sessions/${encodeURIComponent(sessionId)}/row-color`, parseSessionRowColorEvent, { method: "PUT", body: JSON.stringify({ color }), cache: "no-store" }),
   acknowledgeUnread: (session: SessionRef, catalogId: string, throughCompletionOrder: number, machineId = "local") => {
     const body: SessionUnreadAcknowledgeRequest = { cwd: session.cwd, catalogId, throughCompletionOrder };
     return request(sessionPath(session, "unread/acknowledge", machineId), parseSessionUnreadCatalogSnapshot, { method: "POST", body: JSON.stringify(body) });
@@ -396,11 +407,15 @@ export const supervisorApi = {
 
 export const pipelineApi = {
   /** Launch a pipeline run on a repo workspace (machine-local only). */
-  pipelineRun: (repoPath: string, goal: string) => request("api/pipeline-runs", parsePipelineRunAck, { method: "POST", body: JSON.stringify({ repoPath, goal }) }),
+  pipelineRun: (repoPath: string, goal: string, requestId: string) => request("api/pipeline-runs", parsePipelineRunAck, { method: "POST", body: JSON.stringify({ requestId, repoPath, goal }), signal: AbortSignal.timeout(24_000) }),
   /** Query a pipeline run's live phase/status card. */
-  pipelineRunStatus: (runId: string) => request(`api/pipeline-runs/${encodeURIComponent(runId)}/status`, parsePipelineRunStatus),
-  /** Submit a sketch-card decision (approve/revise) to a pipeline run. */
-  pipelineRunDecision: (runId: string, decision: "approve" | "revise") => request(`api/pipeline-runs/${encodeURIComponent(runId)}/decision`, parsePipelineRunDecision, { method: "POST", body: JSON.stringify({ decision }) }),
+  pipelineRunStatus: (runId: string, execution?: string) => {
+    const query = execution !== undefined ? "?" + new URLSearchParams({ execution }).toString() : "";
+    return request(`api/pipeline-runs/${encodeURIComponent(runId)}/status${query}`, parsePipelineRunStatus, { signal: AbortSignal.timeout(12_000) });
+  },
+  /** Submit a sketch-card decision (approve/revise) to a pipeline run. card
+   * omitted decides the run's CURRENT open card server-side. */
+  pipelineRunDecision: (runId: string, decision: "approve" | "revise", card?: PipelineApprovalBinding, feedback?: PipelineRevisionFeedback) => request(`api/pipeline-runs/${encodeURIComponent(runId)}/decision`, parsePipelineRunDecision, { method: "POST", body: JSON.stringify({ decision, ...(card === undefined ? {} : { card }), ...(feedback ? { feedback } : {}) }), signal: AbortSignal.timeout(12_000) }),
 } as const;
 
 export const api = {

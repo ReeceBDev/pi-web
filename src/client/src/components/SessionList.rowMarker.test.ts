@@ -2,37 +2,38 @@
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { SessionInfo } from "../api";
-import { SessionList, rowColorsFromRaw, ROW_COLORS_STORAGE_KEY } from "./SessionList";
+import { SessionList } from "./SessionList";
 
 afterEach(() => {
   document.body.replaceChildren();
-  localStorage.clear();
   vi.useRealTimers();
 });
 
 describe("row color marker (rbowen row-marker)", () => {
-  it("tap applies the dark red mark and persists it, second tap clears it", async () => {
-    const list = await mount([session("s1")]);
+  it("tap reports the dark red mark via onSetRowColor, second tap clears it", async () => {
+    const set = vi.fn();
+    const list = await mount([session("s1")], { onSetRowColor: set });
     const marker = markerFor(list, "s1");
 
     marker.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
     marker.dispatchEvent(new PointerEvent("pointerup", { bubbles: true }));
     await list.updateComplete;
 
-    expect(rowColor(list, "s1")).toBe("#5c1616");
-    expect(rowColorsFromRaw(localStorage.getItem(ROW_COLORS_STORAGE_KEY))["s1"]).toBe("#5c1616");
+    expect(set).toHaveBeenCalledWith("s1", "#5c1616");
 
+    list.rowColors = { s1: "#5c1616" };
+    await list.updateComplete;
     marker.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
     marker.dispatchEvent(new PointerEvent("pointerup", { bubbles: true }));
     await list.updateComplete;
 
-    expect(rowColor(list, "s1")).toBeUndefined();
-    expect(rowColorsFromRaw(localStorage.getItem(ROW_COLORS_STORAGE_KEY))).toEqual({});
+    expect(set).toHaveBeenLastCalledWith("s1", undefined);
   });
 
   it("a 0.5s hold opens the palette, a swatch click sets that color and closes it", async () => {
     vi.useFakeTimers();
-    const list = await mount([session("s1")]);
+    const set = vi.fn();
+    const list = await mount([session("s1")], { onSetRowColor: set });
     const marker = markerFor(list, "s1");
 
     marker.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
@@ -53,7 +54,7 @@ describe("row color marker (rbowen row-marker)", () => {
     if (!teal) throw new Error("Missing teal swatch");
     teal.click();
     await list.updateComplete;
-    expect(rowColor(list, "s1")).toBe("#0f5257");
+    expect(set).toHaveBeenCalledWith("s1", "#0f5257");
     expect(list.shadowRoot?.querySelector(".color-menu-panel")).toBeNull();
   });
 
@@ -69,35 +70,62 @@ describe("row color marker (rbowen row-marker)", () => {
     expect(list.shadowRoot?.querySelector(".color-menu-panel")).toBeNull();
   });
 
-  it("restores marks from localStorage on construction", async () => {
-    localStorage.setItem("pi-web.sessionRowColors", JSON.stringify({ s1: "#1e4d2b" }));
-    const list = await mount([session("s1")]);
+  it("renders marks passed via the rowColors property and tints the row", async () => {
+    const list = await mount([session("s1")], { rowColors: { s1: "#1e4d2b" } });
     expect(rowColor(list, "s1")).toBe("#1e4d2b");
     expect(list.shadowRoot?.querySelector(".action-row.marker-colored")).not.toBeNull();
+    expect(list.shadowRoot?.querySelector(".row-color-marker.marked")).not.toBeNull();
   });
 
   it("selected row keeps the selection colour, not the marker tint (rbowen)", async () => {
-    localStorage.setItem("pi-web.sessionRowColors", JSON.stringify({ s1: "#1e4d2b" }));
-    const list = await mount([session("s1")]);
+    const list = await mount([session("s1")], { rowColors: { s1: "#1e4d2b" } });
     list.selected = session("s1");
     await list.updateComplete;
     expect(list.shadowRoot?.querySelector(".action-row.marker-colored.selected")).not.toBeNull();
     const css = [...(list.shadowRoot?.adoptedStyleSheets ?? [])].flatMap((sheet) => Array.from(sheet.cssRules, (rule) => rule.cssText)).join("\n");
     expect(css).toMatch(/marker-colored:not\(\.selected\)/);
   });
+
+  it("a marked square shows the selected colour with a white glow border on dark marks (rbowen)", async () => {
+    const list = await mount([session("s1")], { rowColors: { s1: "#5c1616" } });
+    await list.updateComplete;
+    const marker = markerFor(list, "s1");
+    expect(marker.classList.contains("marked")).toBe(true);
+    const row = rowFor(list, "s1");
+    expect(row.getAttribute("style")).toContain("--row-marker-bg:#5c1616");
+    expect(row.getAttribute("style")).toContain("--row-marker-border-color:rgb(255 255 255 / 0.95)");
+    expect(row.getAttribute("style")).toContain("--row-marker-glow:0 0 6px 1px rgb(255 255 255 / 0.75)");
+    const css = [...(list.shadowRoot?.adoptedStyleSheets ?? [])].flatMap((sheet) => Array.from(sheet.cssRules, (rule) => rule.cssText)).join("\n");
+    expect(css).toMatch(/row-color-marker\.marked/);
+  });
+
+  it("light marks swap the white glow for a rich navy border for contrast (rbowen)", async () => {
+    const list = await mount([session("s1")], { rowColors: { s1: "#b5ad8a" } });
+    await list.updateComplete;
+    const row = rowFor(list, "s1");
+    expect(row.getAttribute("style")).toContain("--row-marker-border-color:#1e40af");
+    expect(row.getAttribute("style")).toContain("--row-marker-glow:none");
+  });
 });
 
-async function mount(sessions: SessionInfo[]): Promise<SessionList> {
+async function mount(sessions: SessionInfo[], properties: { rowColors?: Record<string, string>; onSetRowColor?: (sessionId: string, color: string | undefined) => void } = {}): Promise<SessionList> {
   const list = new SessionList();
   list.sessions = sessions;
+  if (properties.rowColors !== undefined) list.rowColors = properties.rowColors;
+  if (properties.onSetRowColor !== undefined) list.onSetRowColor = properties.onSetRowColor;
   document.body.append(list);
   await list.updateComplete;
   return list;
 }
 
-function markerFor(list: SessionList, sessionId: string): HTMLButtonElement {
+function rowFor(list: SessionList, sessionId: string): HTMLElement {
   const row = [...(list.shadowRoot?.querySelectorAll<HTMLElement>(".action-row") ?? [])].find((candidate) => candidate.title === `/sessions/${sessionId}.jsonl`);
-  const marker = row?.querySelector<HTMLButtonElement>(".row-color-marker");
+  if (!row) throw new Error(`Missing row for ${sessionId}`);
+  return row;
+}
+
+function markerFor(list: SessionList, sessionId: string): HTMLButtonElement {
+  const marker = rowFor(list, sessionId).querySelector<HTMLButtonElement>(".row-color-marker");
   if (!marker) throw new Error(`Missing row marker for ${sessionId}`);
   return marker;
 }

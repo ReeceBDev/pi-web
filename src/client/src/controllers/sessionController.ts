@@ -2,9 +2,12 @@ import { api as defaultApi, type AskUserCloseResponse, type AskUserSubmission, t
 import type { AppState, ClosedExtensionDialog } from "../appState";
 import { BrowserErrorReporter, sessionBrowserErrorScope, workspaceBrowserErrorScope, type SessionBrowserErrorOwner } from "../browserErrors";
 import { forgetCachedNewSession, isCachedNewSessionInfo, markCachedNewSessionInfo, mergeCachedNewSessions, rememberCachedNewSession, stripCachedNewSessionMarker } from "../cachedNewSessions";
-import { forgetPipelineRun, isRestoredPipelineRunSession, mergePipelineRuns, rememberPipelineRun } from "../cachedPipelineRuns";
+import { isPipelineExecutionId, type PendingPipelineDecision, type PipelineApprovalBinding, type PipelineRevisionFeedback } from "../../../shared/pipelineApproval";
+import { serverPipelineHistory, type PipelineChatHistory } from "../pipelineChatHistory";
+import { forgetPipelineRunRow, isRestoredPipelineRunSession } from "../pipelineRunCatalog";
 import { textMessage } from "../chatMessages";
 import type { ChatLine, ChatPart, PipelineDecisionCard } from "../components/shared";
+import { openPipelineRunEventStream, parsePipelineRunFrame, type PipelineCardFrame, type PipelineRunEventStream } from "../pipelineRunEvents";
 import { machineSessionKey } from "../machineKeys";
 import { isCreatingSessionId } from "../route";
 import { clearDraft, moveDraft, saveDraft } from "../promptDraftStorage";
@@ -63,6 +66,7 @@ export interface SelectedSessionReady {
 
 export interface SessionControllerDependencies {
   api?: typeof defaultApi;
+  pipelineHistory?: PipelineChatHistory;
   captureNavigation?: () => NavigationSelection;
   beginNavigationOperation?: (scope: readonly NavigationScope[]) => NavigationFreshness;
   socket?: SessionEventSocket;
@@ -72,8 +76,9 @@ export interface SessionControllerDependencies {
   replacePromptEditorText?: (replacement: PromptEditorTextReplacement) => void | Promise<void>;
   onSelectedSessionReady?: (selection: SelectedSessionReady) => void;
   onModelScopeChanged?: (revision: number) => void;
-  /** Pipeline run-status poll interval (ms). Tests speed it up. */
-  pipelinePollMs?: number;
+  /** Test hook: factory for the pipeline run-event stream; production opens
+   * one EventSource to /api/pipeline-runs/events for every run on the page. */
+  createPipelineEventStream?: (onFrame: (data: string) => void) => PipelineRunEventStream;
 }
 
 function isUnitWorktreePath(path: string): boolean {
@@ -122,30 +127,29 @@ interface PendingSessionStart {
   /** Set while a pipeline run launch request is in flight (or succeeded, so
    * later sends only queue); reset on failure so the next send retries. */
   pipelineLaunchAttempted?: boolean;
-  /** The launched pipeline run's id, learned from the launch ack; the target
-   * for the status / approve / revise chat commands. */
+  pipelineSubmission?: { requestId: string; goal: string };
+  /** The launched pipeline run's id, learned from the launch ack; the key that
+   * routes this row to the run's event frames and the target for the
+   * status / approve / revise chat commands. */
   pipelineRunId?: string;
-  /** Set on pending starts rebuilt from cached pipeline run storage after a
-   * reload: the row reconnects to an already-running run instead of launching
-   * one, and its chat seeds a reconnect note. */
+  pipelineExecutionRunId?: string;
+  pipelineUnconfirmedDecision?: PendingPipelineDecision;
+  /** Set on pending starts rebuilt from the server pipeline-chat catalog
+   * after a reload: the row reconnects to an already-running run instead of
+   * launching one, and its chat seeds a reconnect note. */
   pipelineRestored?: boolean;
   /** Chat lines shown in the pipeline row (goal, launch ack, command notes).
-   * The row has no backend transcript, so this record is the only store;
-   * reselecting the row re-seeds messages from it. */
+   * The row has no backend session of its own; the durable server transcript
+   * plus this record carry the chat across reselects and reloads. */
   pipelineLines?: ChatLine[];
+  pipelineHistoryId?: string;
+  pipelineHistoryLoaded?: boolean;
+  pipelineHistoryLoading?: boolean;
+  pipelineOutbox?: Map<string, ChatLine>;
+  pipelineSaving?: boolean;
   /** The live decision-card line: one stable line whose parts are rebuilt on
-   * every status poll. Also lives in pipelineLines. */
+   * every event frame for the run. Also lives in pipelineLines. */
   pipelineCard?: ChatLine;
-  /** Last status view seen by the poll; the card line rebuilds from it when a
-   * decision submit flips local button state. */
-  pipelineLastView?: Record<string, unknown>;
-  /** phase of the last accepted poll; drives phase-transition notes. */
-  pipelineLastPhase?: string;
-  /** `${questionId}@${revision}` keys decided from this client this page
-   * load; keeps the card's buttons disabled after the decision. */
-  pipelineDecidedKeys?: string[];
-  /** The `${questionId}@${revision}` key with a decision request in flight. */
-  pipelineDecideInFlight?: string;
   /**
    * The real session id, learned from the daemon's `session.startup` events
    * long before the create request resolves. It is what lets the startup view
@@ -155,10 +159,48 @@ interface PendingSessionStart {
   backendSessionId?: string;
 }
 
+/** In-memory state for one pipeline run, keyed by projectRunId (the event
+ * frame aggregate id). Fed only by the event stream and the launch ack; it
+ * dies with the page — no storage, no polling. A page reload rebuilds it
+ * from the worker's from=0 full replay. */
+interface PipelineRunMemory {
+  lifecycle: "started" | "finished";
+  /** Latest transition's "to" phase; empty until the first transition frame. */
+  phase: string;
+  /** reasonCode of the finished transition; undefined while the run is live. */
+  closeStatus?: string;
+  /** Latest transition's worker-dispatch detail (the queue display). */
+  detail?: string;
+  /** The worker execution identity carried by newer transition frames. */
+  executionRunId?: string;
+  /** The run's open approval card; consumed/expired frames remove it. */
+  card?: PipelineCardMemory | undefined;
+}
+
+/** The run's open card, with this client's decision bookkeeping: the buttons
+ * stay disabled after a decision until a new revision (or question) opens. */
+interface PipelineCardMemory {
+  questionId: string;
+  revision: number;
+  artifactSha256?: string;
+  stage?: string;
+  /** `${questionId}@${revision}` keys decided from this client this page load. */
+  decidedKeys: string[];
+  /** The key with a decision request in flight. */
+  decideInFlight?: string;
+}
+
 interface SuppressedCreatedSession {
   session: SessionInfo;
   machineId: string;
+  parkedAt: number;
 }
+
+// A created-announcement is parked only to dedupe the window while its
+// create request is in flight — a window that lasts seconds. A park older
+// than this is stale (its create settled or its pending start leaked) and
+// must stop stripping the session from workspace listings.
+const SUPPRESSED_CREATED_TTL_MS = 60_000;
 
 interface SelectedSessionRefreshBuffer {
   target: SelectedSessionRefreshTarget;
@@ -184,6 +226,7 @@ export interface SessionSelectionOptions {
 export class SessionController {
   private readonly socket: SessionEventSocket;
   private readonly api: typeof defaultApi;
+  private readonly pipelineHistory: PipelineChatHistory | undefined;
   private readonly transcripts: ChatTranscriptStore;
   private readonly notifications: SessionNotificationSessionBridge | undefined;
   private readonly navigateToSession: SessionControllerDependencies["navigateToSession"];
@@ -193,9 +236,16 @@ export class SessionController {
   private readonly captureNavigation: SessionControllerDependencies["captureNavigation"];
   private readonly beginNavigationOperation: SessionControllerDependencies["beginNavigationOperation"];
   private readonly browserErrors: BrowserErrorReporter;
-  private readonly pipelinePollMs: number;
-  /** Live run-status pollers keyed by run id; stopped on close/discard/dispose. */
-  private readonly pipelinePollers = new Map<string, ReturnType<typeof setInterval>>();
+  private readonly closedDialogsBySession = new Map<string, ClosedExtensionDialog[]>();
+  private readonly createPipelineEventStream: SessionControllerDependencies["createPipelineEventStream"];
+  /** One event stream for the whole page (all runs ride one stream; frames
+   * route by projectRunId). Opened once in the constructor: the boot replay
+   * rebuilds every run's memory before any row asks for it. */
+  private pipelineEventStream: PipelineRunEventStream | undefined;
+  /** In-memory run state keyed by projectRunId; see PipelineRunMemory. */
+  private readonly pipelineRuns = new Map<string, PipelineRunMemory>();
+  /** O(1) routing from an event frame's projectRunId to its open chat row. */
+  private readonly pipelineRowsByRunId = new Map<string, PendingSessionStart>();
   private selectionSeq = 0;
   private disposed = false;
   // Join-time stream watermark for the selected session. `seq` is the
@@ -230,6 +280,7 @@ export class SessionController {
   ) {
     this.socket = deps.socket ?? new SessionSocket();
     this.api = deps.api ?? defaultApi;
+    this.pipelineHistory = deps.pipelineHistory ?? (this.api === defaultApi ? serverPipelineHistory : undefined);
     this.transcripts = deps.transcripts ?? new ChatTranscriptStore();
     this.notifications = deps.notifications;
     this.navigateToSession = deps.navigateToSession;
@@ -238,8 +289,13 @@ export class SessionController {
     this.onModelScopeChanged = deps.onModelScopeChanged;
     this.captureNavigation = deps.captureNavigation;
     this.beginNavigationOperation = deps.beginNavigationOperation;
-    this.pipelinePollMs = deps.pipelinePollMs ?? 3000;
+    this.createPipelineEventStream = deps.createPipelineEventStream;
     this.browserErrors = new BrowserErrorReporter(getState, setState);
+    // Boot rebuild: open the aggregated run-event stream at construction so a
+    // fresh boot (or a mid-run reload) replays the worker's full event history
+    // from=0 and re-derives every run row and open card in memory — no browser
+    // storage. Reconnects resume from Last-Event-ID on the same EventSource.
+    this.openPipelineEventStream();
   }
 
   applyGlobalEvent(event: GlobalSessionEvent): void {
@@ -253,7 +309,8 @@ export class SessionController {
 
   dispose() {
     this.disposed = true;
-    for (const runId of [...this.pipelinePollers.keys()]) this.stopPipelinePolling(runId);
+    this.pipelineEventStream?.close();
+    this.pipelineEventStream = undefined;
     this.selectionSeq += 1;
     this.socket.close();
     this.clearPendingUpdates();
@@ -322,8 +379,8 @@ export class SessionController {
     this.insertAndSelectPendingSession(pending.session, { updateUrl: options?.updateUrl });
     if (pipeline) {
       // Pipeline rows exist client-side only: no backend session is created.
-      // The launch itself remembers the run in cachedPipelineRuns storage, so
-      // the row is rebuilt after a reload and keeps driving the run.
+      // The run's frames (replayed from zero on boot) and the server chat
+      // catalog rebuild the row after a reload and keep driving the run.
       return;
     }
     // Persist the row before the backend answers: a reload mid-start (mobile tab
@@ -438,7 +495,7 @@ export class SessionController {
       activity: session.archived === true ? undefined : this.getState().sessionActivities[session.id],
       pendingAsk: session.archived === true ? undefined : this.getState().sessionStatuses[session.id]?.pendingAsk,
       pendingDialogs: session.archived === true ? [] : (this.getState().sessionStatuses[session.id]?.pendingDialogs ?? []),
-      closedDialogs: [],
+      closedDialogs: this.closedDialogsBySession.get(this.sessionCacheKey(session.id)) ?? [],
       availableThinkingLevels: [],
     });
     let socketConnected = false;
@@ -614,6 +671,7 @@ export class SessionController {
       activity: state.selectedSession?.id === session.id ? activity : state.activity,
       error: "",
     });
+    if (pending.pipeline === true) this.maybeLaunchPipelineRun(pending, queued);
   }
 
   /** Launch the pipeline run for a pending row's first prompt send. The
@@ -627,19 +685,28 @@ export class SessionController {
 
   private async launchPipelineRun(pending: PendingSessionStart, queued: QueuedPendingSessionSend): Promise<void> {
     const text = queued.type === "prompt" ? queued.text : "";
-    this.appendPipelineLines(pending, [textMessage("user", text)]);
     let launched = false;
     let line: ChatLine;
     try {
-      const result = await this.api.pipelineRun(pending.cwd, text);
+      // The in-memory submission identity makes an uncertain launch retry the
+      // SAME request within this page view (the server catalog registers the
+      // run on launch, so no browser-storage copy is needed).
+      const submission = (pending.pipelineSubmission ??= { requestId: crypto.randomUUID(), goal: text });
+      pending.pipelineHistoryId = submission.requestId;
+      this.appendPipelineLines(pending, [{ ...textMessage("user", text), ...(submission.goal === text ? { pipelineId: "goal" } : {}) }]);
+      if (submission.goal !== text) throw new Error("This submission already has a goal. Resend the original message to retry, or use New Work for a different task.");
+      const result = await this.api.pipelineRun(pending.cwd, text, submission.requestId);
       launched = result.ok;
       if (result.ok) {
         pending.pipelineRunId = result.projectRunId;
-        rememberPipelineRun({ runId: result.projectRunId, cwd: pending.cwd, goal: text, created: new Date().toISOString(), machineId: pending.machineId });
+        if (isPipelineExecutionId(result.executionRunId)) pending.pipelineExecutionRunId = result.executionRunId;
+        this.saveServerChat(pending, pending.pipelineLines ?? []);
       }
       line = result.ok
         ? textMessage("system", `Pipeline run started · ${result.projectRunId} · decision cards post here`)
-        : textMessage("system", `Pipeline run failed · ${result.reason}${result.detail === "" ? "" : ` · ${result.detail}`}`);
+        : result.reason === "chat_save_pending"
+          ? textMessage("system", result.detail)
+          : textMessage("system", `Pipeline run failed · ${result.reason}${result.detail === "" ? "" : ` · ${result.detail}`}`);
     } catch (error) {
       line = textMessage("system", `Pipeline run failed · ${errorMessage(error)}`);
     }
@@ -647,11 +714,37 @@ export class SessionController {
     const index = pending.queuedSends.indexOf(queued);
     if (index >= 0) pending.queuedSends.splice(index, 1);
     this.dropNextQueuedSessionMessage(pending.tempId);
-    if (launched) {
-      this.showPipelineRunActivity(pending);
-      this.startPipelinePolling(pending);
+    if (launched && pending.pipelineRunId !== undefined) {
+      // Promote the row to its run id, then index it for the event frames:
+      // registerPipelineRunRow seeds the in-memory run entry, opens the shared
+      // stream, and renders the (initially idle) card line.
+      this.promotePipelineRow(pending);
+      this.registerPipelineRunRow(pending.pipelineRunId, pending);
     }
     this.appendPipelineLines(pending, [line]);
+  }
+
+  private promotePipelineRow(pending: PendingSessionStart): void {
+    const runId = pending.pipelineRunId;
+    if (runId === undefined || pending.discarded || pending.tempId === runId) return;
+    const tempId = pending.tempId;
+    const state = this.getState();
+    const session = { ...pending.session, id: runId, path: "pi-web://pipeline-run/" + runId };
+    pending.tempId = runId;
+    pending.session = session;
+    this.pendingSessionStarts.delete(tempId);
+    this.pendingSessionStarts.set(runId, pending);
+    const selected = state.selectedSession?.id === tempId;
+    const sessionActivities = Object.fromEntries(Object.entries(state.sessionActivities).filter(([id]) => id !== tempId));
+    this.setState({
+      sessions: state.sessions.map((row) => row.id === tempId ? session : row),
+      sessionActivities,
+      ...(selected ? { selectedSession: session } : {}),
+    });
+    if (selected) {
+      this.sessionSelection.rememberSession({ ...session, cwd: this.workspaceSelectionKey(session.cwd) });
+      this.updateUrl({ replace: true });
+    }
   }
 
   /** After a successful launch the row's activity names the run — the old
@@ -667,15 +760,107 @@ export class SessionController {
     });
   }
 
-  /** Show lines in the open chat of a pipeline pending row. The row has no
-   * backend transcript, so lines live only in the selected-session state. */
+  /** Commit each visible change to its run even when another chat is selected. */
   private appendPipelineLines(pending: PendingSessionStart, lines: ChatLine[]): void {
     if (pending.discarded) return;
-    // Record before the selected-guard: every selectClientPendingStartSession
-    // wipes messages, so reselecting the row re-seeds from this record.
-    pending.pipelineLines = [...(pending.pipelineLines ?? []), ...lines];
-    if (this.getState().selectedSession?.id !== pending.tempId) return;
-    this.setState({ messages: [...this.getState().messages, ...lines] });
+    const transcript = [...(pending.pipelineLines ?? [])];
+    const changes: ChatLine[] = [];
+    for (const input of lines) {
+      const id = input.pipelineId ?? crypto.randomUUID();
+      const index = transcript.findIndex(row => row.pipelineId === id);
+      const old = transcript[index];
+      if (old && JSON.stringify(old.parts) === JSON.stringify(input.parts)) continue;
+      const stamp = old?.meta?.timestamp ?? input.meta?.timestamp ?? new Date().toISOString();
+      const order = old?.pipelineOrder ?? Math.max(Date.now() * 1000, (transcript.at(-1)?.pipelineOrder ?? 0) + 1);
+      const version = Math.max(Date.now() * 1000, (old?.pipelineVersion ?? old?.pipelineOrder ?? 0) + 1);
+      // Stamp in place: callers hold the line's identity (updatePipelineCardLine
+      // keeps the card line object in pending.pipelineCard and mutates its parts
+      // on every frame), so a clone here would desync the card from its row.
+      input.pipelineId = id;
+      input.pipelineOrder = order;
+      input.pipelineVersion = version;
+      input.meta = { ...input.meta, timestamp: stamp };
+      if (index < 0) transcript.push(input);
+      else transcript[index] = input;
+      changes.push(input);
+    }
+    if (changes.length === 0) return;
+    pending.pipelineLines = transcript;
+    this.saveServerChat(pending, changes);
+    if (this.getState().selectedSession?.id === pending.tempId) {
+      this.setState({ messages: transcript });
+    }
+  }
+
+  /** Send changed rows in order. A failed batch stays queued for the next save or reopen. */
+  private saveServerChat(pending: PendingSessionStart, lines: ChatLine[]): void {
+    const store = this.pipelineHistory;
+    const run = pending.pipelineRunId;
+    if (!store || run === undefined || pending.discarded) return;
+    const outbox = pending.pipelineOutbox ??= new Map();
+    for (const row of lines) if (row.pipelineId !== undefined) outbox.set(row.pipelineId, row);
+    if (pending.pipelineSaving === true || outbox.size === 0) return;
+    pending.pipelineSaving = true;
+    void (async () => {
+      try {
+        while (outbox.size && !pending.discarded) {
+          const batch: ChatLine[] = [];
+          let bytes = 0;
+          for (const row of outbox.values()) {
+            const length = new TextEncoder().encode(JSON.stringify(row)).length;
+            if (batch.length > 0 && (batch.length >= 32 || bytes + length > 1024 * 1024)) break;
+            batch.push(row);
+            bytes += length;
+          }
+          await store.save(run, batch);
+          for (const row of batch) if (row.pipelineId !== undefined && outbox.get(row.pipelineId) === row) outbox.delete(row.pipelineId);
+        }
+      } catch {
+        if (this.getState().selectedSession?.id === pending.tempId) this.setState({ error: "Server chat save is pending. Reopening this run will retry." });
+      } finally { pending.pipelineSaving = false; }
+    })();
+  }
+
+  private loadServerChat(pending: PendingSessionStart): void {
+    const store = this.pipelineHistory;
+    const run = pending.pipelineRunId;
+    if (run === undefined || !store || pending.pipelineHistoryLoaded === true || pending.pipelineHistoryLoading === true || pending.discarded) return;
+    pending.pipelineHistoryLoading = true;
+    void store.load(run).then(saved => {
+      if (pending.discarded || this.disposed) return;
+      const local = pending.pipelineLines ?? [];
+      const rows = new Map(local.map(row => [row.pipelineId, row]));
+      const fetched: ChatLine[] = [];
+      for (const stored of saved) {
+        const cached = rows.get(stored.pipelineId);
+        let row = stored;
+        if (cached) {
+          const useStoredBody = cached !== pending.pipelineCard &&
+            ((stored.pipelineVersion ?? 0) > (cached.pipelineVersion ?? 0) || (stored.pipelineId === "goal" && cached.pipelineVersion === 0));
+          if (!useStoredBody) {
+            // A live status can beat history back to a fresh browser. Keep its controls
+            // but put the card at the original time and position recorded by the server.
+            if (stored.pipelineId === "goal" && stored.pipelineVersion === 0) continue;
+            if (stored.pipelineOrder === undefined || stored.meta?.timestamp === undefined ||
+                (stored.pipelineOrder === cached.pipelineOrder && stored.meta.timestamp === cached.meta?.timestamp)) continue;
+            row = { ...cached, pipelineOrder: stored.pipelineOrder, meta: { ...cached.meta, timestamp: stored.meta.timestamp } };
+            if (cached === pending.pipelineCard) pending.pipelineCard = row;
+          }
+        }
+        rows.set(row.pipelineId, row);
+        fetched.push(row);
+      }
+      if (fetched.length) {
+        const merged = [...rows.values()].sort((a, b) => (a.pipelineOrder ?? 0) - (b.pipelineOrder ?? 0));
+        pending.pipelineLines = merged;
+        if (this.getState().selectedSession?.id === pending.tempId) this.setState({ messages: merged });
+      }
+      pending.pipelineHistoryLoaded = true;
+      const acknowledged = new Map(saved.map(row => [row.pipelineId, row.pipelineVersion ?? 0]));
+      this.saveServerChat(pending, [...rows.values()].filter(row => !acknowledged.has(row.pipelineId) || (row.pipelineVersion ?? 0) > (acknowledged.get(row.pipelineId) ?? 0)));
+    }).catch(() => {
+      if (this.getState().selectedSession?.id === pending.tempId) this.setState({ error: "Server chat history is unavailable. Showing the saved browser copy." });
+    }).finally(() => { pending.pipelineHistoryLoading = false; });
   }
 
   /** One-shot status / approve / revise against the launched run. The command
@@ -688,144 +873,176 @@ export class SessionController {
     if (runId === undefined) {
       line = textMessage("system", "Pipeline command failed · no run id recorded for this chat");
     } else if (command === "status") {
-      try {
-        const result = await this.api.pipelineRunStatus(runId);
-        line = result.ok
-          ? textMessage("system", `Pipeline status · ${runId} · ${pipelineStatusSummary(result.view)}`)
-          : textMessage("system", `Pipeline status failed · ${result.reason}${result.detail === "" ? "" : ` · ${result.detail}`}`);
-      } catch (error) {
-        line = textMessage("system", `Pipeline status failed · ${errorMessage(error)}`);
-      }
+      // Rendered from the event-stream memory; no status CLI round-trip.
+      const memory = this.pipelineRuns.get(runId);
+      line = textMessage("system", memory ? "Pipeline status · " + runId + " · " + pipelineStatusSummary(memory) : "Waiting for pipeline status");
+    } else if (command === "revise") {
+      line = textMessage("system", "Open the decision card and enter the correction you want the next worker to make.");
     } else {
-      try {
-        const result = await this.api.pipelineRunDecision(runId, command);
-        line = result.ok
-          ? textMessage("system", `Pipeline decision accepted · ${pipelineDecisionSummary(result.receipt)}`)
-          : textMessage("system", `Pipeline decision failed · ${result.reason}${result.detail === "" ? "" : ` · ${result.detail}`}`);
-      } catch (error) {
-        line = textMessage("system", `Pipeline decision failed · ${errorMessage(error)}`);
-      }
+      // A card-less submission decides the run's CURRENT open card server-side
+      // (the card frames carry no binding identity to forward).
+      await this.submitPipelineDecision(command, runId);
+      return;
     }
     this.appendPipelineLines(pending, [line]);
   }
 
-  /** Poll a launched run's status: the latest view renders as the row's
-   * decision card (artifact visible, Approve/Revise buttons), phase
-   * transitions append notes, a closed run appends its close status and stops
-   * the poller. Drives the run from the UI — typed status/approve/revise
-   * commands stay as a fallback, never a requirement. */
-  private startPipelinePolling(pending: PendingSessionStart): void {
-    const runId = pending.pipelineRunId;
-    if (runId === undefined || this.pipelinePollers.has(runId) || this.disposed) return;
-    let inFlight = false;
-    const timer = setInterval(() => {
-      if (pending.discarded || this.disposed) {
-        this.stopPipelinePolling(runId);
-        return;
+  /** Approve/revise the open card from its buttons (the card UI, not typed
+   * commands). Receipt renders as a note; the decided question's buttons stay
+   * disabled until a new revision (or question) opens. The submission is
+   * decision-ONLY: card frames carry no binding identity, so the server binds
+   * the run's CURRENT open card. */
+  async submitPipelineDecision(decision: "approve" | "revise", runId: string, binding?: PipelineApprovalBinding, feedback?: PipelineRevisionFeedback): Promise<void> {
+    const session = this.getState().selectedSession;
+    const pending = session === undefined ? undefined : this.pendingSessionStarts.get(session.id);
+    if (pending?.pipelineRunId !== runId || pending.discarded) return;
+    const memoryCard = this.pipelineRuns.get(runId)?.card;
+    if (memoryCard === undefined || memoryCard.decideInFlight !== undefined) return;
+    const key = `${memoryCard.questionId}@${String(memoryCard.revision)}`;
+    const cardPart = pending.pipelineCard?.parts[0];
+    const card = cardPart?.type === "pipelineCard" ? cardPart.card : undefined;
+    const unconfirmed = pending.pipelineUnconfirmedDecision;
+    const retrying = unconfirmed?.decision === decision && (unconfirmed.feedback ?? undefined) === (feedback ?? undefined);
+    if (!retrying && (memoryCard.decidedKeys.includes(key) || card?.decided === true)) return;
+    const submission: PendingPipelineDecision = { ...(binding === undefined ? {} : { binding }), decision, ...(feedback ? { feedback } : {}) };
+    if (binding !== undefined || unconfirmed !== undefined) pending.pipelineUnconfirmedDecision = submission;
+    memoryCard.decideInFlight = key;
+    this.updatePipelineCardLine(pending, runId);
+    try {
+      const result = feedback ? await this.api.pipelineRunDecision(runId, decision, binding, feedback)
+        : await this.api.pipelineRunDecision(runId, decision, binding);
+      if (result.ok) memoryCard.decidedKeys = [...memoryCard.decidedKeys, key];
+      if (result.ok || result.reason === "stale-card" || result.reason === "invalid-feedback") delete pending.pipelineUnconfirmedDecision;
+      this.appendPipelineLines(pending, [result.ok
+        ? textMessage("system", "Pipeline decision accepted · " + pipelineDecisionSummary(result.receipt))
+        : textMessage("system", "Pipeline decision could not be confirmed · " + result.reason + (result.detail !== "" ? " · " + result.detail : ""))]);
+    } catch (error) {
+      this.appendPipelineLines(pending, [textMessage("system", "Pipeline decision acknowledgement pending · " + errorMessage(error))]);
+    } finally {
+      delete memoryCard.decideInFlight;
+      if (!this.disposed && this.pendingSessionStarts.get(pending.tempId) === pending) {
+        this.updatePipelineCardLine(pending, runId);
       }
-      if (inFlight) return; // status CLI can hang on a busy Temporal; skip the tick
-      inFlight = true;
-      void this.pollPipelineRun(pending, runId).finally(() => { inFlight = false; });
-    }, this.pipelinePollMs);
-    this.pipelinePollers.set(runId, timer);
-    void this.pollPipelineRun(pending, runId);
-  }
-
-  private stopPipelinePolling(runId: string): void {
-    const timer = this.pipelinePollers.get(runId);
-    if (timer !== undefined) {
-      clearInterval(timer);
-      this.pipelinePollers.delete(runId);
     }
   }
 
-  private async pollPipelineRun(pending: PendingSessionStart, runId: string): Promise<void> {
-    let view: Record<string, unknown>;
-    try {
-      const result = await this.api.pipelineRunStatus(runId);
-      if (!result.ok) {
-        // A deleted workflow reports RUN_STATUS_FAILED with "workflow not
-        // found" in the detail — retrying can never succeed, so stop instead
-        // of polling a ghost run forever. Any other failure stays transient:
-        // keep polling silently.
-        if (result.reason === "RUN_STATUS_FAILED" && /workflow not found/i.test(result.detail)) {
-          this.stopPipelinePolling(runId);
-          if (pending.pipelineLastPhase !== "NOT_FOUND") {
-            pending.pipelineLastPhase = "NOT_FOUND";
-            this.appendPipelineLines(pending, [textMessage("system", "Pipeline run not found · status polling stopped")]);
-          }
-        }
-        return;
-      }
-      view = result.view;
-    } catch {
+  /** Attach a launched run to this page: seed the registry entry, index the
+   * row for O(1) frame routing, open the shared event stream, and render the
+   * (initially idle) card line. */
+  private registerPipelineRunRow(runId: string, pending: PendingSessionStart): void {
+    if (!this.pipelineRuns.has(runId)) this.pipelineRuns.set(runId, { lifecycle: "started", phase: "" });
+    this.pipelineRowsByRunId.set(runId, pending);
+    this.openPipelineEventStream();
+    this.showPipelineRunActivity(pending);
+    this.updatePipelineCardLine(pending, runId);
+  }
+
+  /** Open the one-per-page EventSource subscription. All runs ride a single
+   * stream; frames route by projectRunId. The browser reconnects on its own
+   * when the server ends the stream. */
+  private openPipelineEventStream(): void {
+    if (this.pipelineEventStream !== undefined || this.disposed) return;
+    // Node test runs construct the controller without the injected factory
+    // and have no EventSource; browsers always do, so the boot replay there
+    // is unaffected.
+    if (this.createPipelineEventStream === undefined && typeof EventSource === "undefined") return;
+    this.pipelineEventStream = (this.createPipelineEventStream ?? openPipelineRunEventStream)((data) => { this.applyPipelineRunFrame(data); });
+  }
+
+  /** Apply one pipeline run-event frame. ANY transition of a known-or-unknown
+   * run opens/updates its memory — the boot replay must re-derive runs from
+   * replayed transitions alone (real replays carry lifecycle only on some
+   * frames), a "finished" transition closes the run (and drops its card), and
+   * card frames open, update, or remove the approval card. Frames route by
+   * the aggregate id — the projectRunId — and the run's open row (if any)
+   * re-renders. */
+  private applyPipelineRunFrame(data: string): void {
+    const frame = parsePipelineRunFrame(data);
+    if (frame === undefined) return;
+    if (frame.kind === "transition") {
+      this.applyPipelineTransition(frame.runId, this.openPipelineRunMemory(frame.runId), frame);
+    } else {
+      const memory = this.pipelineRuns.get(frame.runId);
+      if (memory !== undefined) this.applyPipelineCardFrame(memory, frame.card);
+    }
+    const pending = this.pipelineRowsByRunId.get(frame.runId);
+    if (pending !== undefined) this.updatePipelineCardLine(pending, frame.runId);
+  }
+
+  private openPipelineRunMemory(runId: string): PipelineRunMemory {
+    const existing = this.pipelineRuns.get(runId);
+    if (existing !== undefined) return existing;
+    const fresh: PipelineRunMemory = { lifecycle: "started", phase: "" };
+    this.pipelineRuns.set(runId, fresh);
+    return fresh;
+  }
+
+  private applyPipelineTransition(runId: string, memory: PipelineRunMemory, frame: { lifecycle: "started" | "finished" | undefined; to: string | undefined; reasonCode: string | undefined; detail: string | undefined; executionRunId: string | undefined }): void {
+    if (frame.detail !== undefined) memory.detail = frame.detail;
+    if (frame.executionRunId !== undefined) memory.executionRunId = frame.executionRunId;
+    if (frame.lifecycle === "finished") {
+      memory.lifecycle = "finished";
+      memory.closeStatus = frame.reasonCode ?? "unknown";
+      memory.card = undefined;
+      const pending = this.pipelineRowsByRunId.get(runId);
+      if (pending !== undefined) this.appendPipelineLines(pending, [{ ...textMessage("system", `Pipeline run closed · ${memory.closeStatus}`), pipelineId: "closed:" + (memory.executionRunId ?? runId) }]);
       return;
     }
-    if (pending.discarded) return;
-    pending.pipelineLastView = view;
-    const phase = typeof view["phase"] === "string" ? view["phase"] : "UNKNOWN";
-    if (phase === "CLOSED") {
-      this.stopPipelinePolling(runId);
-      if (pending.pipelineLastPhase !== "CLOSED") {
-        pending.pipelineLastPhase = "CLOSED";
-        const closeStatus = typeof view["closeStatus"] === "string" ? view["closeStatus"] : "unknown";
-        this.appendPipelineLines(pending, [textMessage("system", `Pipeline run closed · ${closeStatus}`)]);
-      }
-    } else if (pending.pipelineLastPhase !== undefined && pending.pipelineLastPhase !== phase) {
-      pending.pipelineLastPhase = phase;
-      this.appendPipelineLines(pending, [textMessage("system", `Pipeline phase · ${phase}`)]);
-    } else {
-      pending.pipelineLastPhase = phase;
-    }
-    this.updatePipelineCardLine(pending, runId, view);
+    if (frame.to === undefined || memory.phase === frame.to) return;
+    memory.phase = frame.to;
+    const pending = this.pipelineRowsByRunId.get(runId);
+    if (pending !== undefined && memory.lifecycle === "started") this.appendPipelineLines(pending, [textMessage("system", `Pipeline phase · ${frame.to}`)]);
   }
 
-  /** The run's decision card: one stable line whose parts are rebuilt on every
-   * poll (fresh object identity so Lit re-renders the card). */
-  private updatePipelineCardLine(pending: PendingSessionStart, runId: string, view: Record<string, unknown>): void {
-    const phase = typeof view["phase"] === "string" ? view["phase"] : "UNKNOWN";
-    const closeStatus = typeof view["closeStatus"] === "string" ? view["closeStatus"] : undefined;
-    const card = pipelineCardOf(pending, view);
-    const part: ChatPart = { type: "pipelineCard", runId, phase, ...(closeStatus === undefined ? {} : { closeStatus }), ...(card === undefined ? {} : { card }) };
-    const line = pending.pipelineCard;
+  private applyPipelineCardFrame(memory: PipelineRunMemory, card: PipelineCardFrame): void {
+    if (card.state !== "open") {
+      // consumed / expired: the question is settled — drop the card so the
+      // row's card line falls back to its idle text.
+      memory.card = undefined;
+      return;
+    }
+    const previous = memory.card;
+    memory.card = {
+      questionId: card.questionId,
+      revision: card.revision,
+      ...(card.artifactSha256 === undefined ? {} : { artifactSha256: card.artifactSha256 }),
+      ...(card.stage === undefined ? {} : { stage: card.stage }),
+      // The decided bookkeeping carries across revisions of the same question:
+      // old revision keys stay decided, the new revision re-enables buttons.
+      decidedKeys: previous?.questionId === card.questionId ? previous.decidedKeys : [],
+    };
+  }
+
+  /** The run's decision card: one stable line whose parts are rebuilt on
+   * every frame for the run (fresh object identity so Lit re-renders).
+   * Keeps the live row fields: the worker-dispatch queue detail shows while
+   * the run waits for a worker, and an unconfirmed decision retry renders on
+   * the card. After a reload the durable chat's card line (restored parts
+   * carry the stale marker) is adopted instead of adding a second live card
+   * line. */
+  private updatePipelineCardLine(pending: PendingSessionStart, runId: string): void {
+    const memory = this.pipelineRuns.get(runId);
+    const card = pipelineCardOf(memory);
+    const closeStatus = memory?.lifecycle === "finished" ? memory.closeStatus ?? "unknown" : undefined;
+    const queue = memory?.lifecycle === "started" && (memory.phase === "WAITING_FOR_WORKER" || memory.phase === "QUEUED") ? memory.detail : undefined;
+    const part: ChatPart = {
+      type: "pipelineCard", runId, phase: memory?.phase ?? "",
+      ...(closeStatus === undefined ? {} : { closeStatus }), ...(card === undefined ? {} : { card }),
+      ...(queue === undefined ? {} : { detail: queue }),
+      ...(pending.pipelineUnconfirmedDecision === undefined ? {} : { retry: pending.pipelineUnconfirmedDecision }),
+    };
+    let line = pending.pipelineCard
+      ?? [...(pending.pipelineLines ?? [])].reverse().find((row) => row.parts[0]?.type === "pipelineCard" && row.parts[0].stale === true);
     if (line !== undefined && pending.pipelineLines?.includes(line) === true) {
       line.parts = [part];
     } else {
       const fresh: ChatLine = { role: "system", parts: [part] };
       pending.pipelineCard = fresh;
       this.appendPipelineLines(pending, [fresh]);
+      line = fresh;
     }
+    pending.pipelineCard = line;
     if (this.getState().selectedSession?.id === pending.tempId) this.setState({ messages: [...this.getState().messages] });
-  }
-
-  /** Approve/revise the open card from its buttons (the card UI, not typed
-   * commands). Receipt renders as a note; the decided question's buttons stay
-   * disabled until a new revision (or question) opens. */
-  async submitPipelineDecision(decision: "approve" | "revise"): Promise<void> {
-    const session = this.getState().selectedSession;
-    const pending = session === undefined ? undefined : this.pendingSessionStarts.get(session.id);
-    const runId = pending?.pipelineRunId;
-    const cardPart = pending?.pipelineCard?.parts[0];
-    if (pending === undefined || runId === undefined || cardPart?.type !== "pipelineCard" || cardPart.card === undefined) return;
-    const card = cardPart.card;
-    const key = `${card.questionId}@${String(card.revision)}`;
-    if (card.decided === true || card.decisionPending === true || (pending.pipelineDecidedKeys ?? []).includes(key)) return;
-    pending.pipelineDecideInFlight = key;
-    const view = pending.pipelineLastView;
-    if (view !== undefined) this.updatePipelineCardLine(pending, runId, view);
-    try {
-      const result = await this.api.pipelineRunDecision(runId, decision);
-      if (result.ok) pending.pipelineDecidedKeys = [...(pending.pipelineDecidedKeys ?? []), key];
-      this.appendPipelineLines(pending, [result.ok
-        ? textMessage("system", `Pipeline decision accepted · ${pipelineDecisionSummary(result.receipt)}`)
-        : textMessage("system", `Pipeline decision failed · ${result.reason}${result.detail === "" ? "" : ` · ${result.detail}`}`)]);
-    } catch (error) {
-      this.appendPipelineLines(pending, [textMessage("system", `Pipeline decision failed · ${errorMessage(error)}`)]);
-    } finally {
-      delete pending.pipelineDecideInFlight;
-      const latest = pending.pipelineLastView;
-      if (latest !== undefined) this.updatePipelineCardLine(pending, runId, latest);
-    }
   }
 
   private async flushQueuedPendingSends(session: SessionInfo, machineId: string, queuedSends: readonly QueuedPendingSessionSend[], errorOwner: SessionBrowserErrorOwner): Promise<void> {
@@ -1233,8 +1450,16 @@ export class SessionController {
       // and then discarding the fetched list would lose not-yet-persisted
       // sessions once the stale catalog snapshot is reused without a refetch.
       if (selectedMachineId(this.getState()) !== machineId || this.getState().selectedWorkspace?.id !== workspace.id) return;
-      const listedSessions = mergePipelineRuns(workspace.path, mergeCachedNewSessions(workspace.path, fetchedSessions, machineId)
-        .filter((session) => !this.isSuppressedCreatedSession(session, machineId)), machineId);
+      // A parked created-announcement can outlive the create that justified it
+      // (a duplicate announcement may land after that create resolved). The
+      // parked entry is stripped from every refresh below, so stripping the
+      // SELECTED session here is the vanish: selection yanked from the open
+      // composer while the user watches. Keep the selected session visible;
+      // genuine server-side deletes still move selection, because they omit
+      // the session from fetchedSessions entirely.
+      const selectedSessionId = this.getState().selectedSession?.id;
+      const listedSessions = mergeCachedNewSessions(workspace.path, fetchedSessions, machineId)
+        .filter((session) => !this.isSuppressedCreatedSession(session, machineId) || session.id === selectedSessionId);
       const sessions = this.mergePendingStartSessions(workspace.path, listedSessions, machineId);
       this.registerRestoredPipelineStarts(sessions, workspace, machineId);
       const selectedSession = this.getState().selectedSession;
@@ -1284,6 +1509,7 @@ export class SessionController {
     if (pendingStart !== undefined) {
       pendingStart.discarded = true;
       pendingStart.queuedSends = [];
+      if (pendingStart.pipelineRunId !== undefined) this.pipelineRowsByRunId.delete(pendingStart.pipelineRunId);
     }
     else {
       void this.api.stop(session, selectedMachineId(this.getState())).catch(() => {
@@ -1291,7 +1517,7 @@ export class SessionController {
       });
     }
     forgetCachedNewSession(session.id, selectedMachineId(this.getState()));
-    forgetPipelineRun(session.id, selectedMachineId(this.getState()));
+    forgetPipelineRunRow(pendingStart?.pipelineRunId ?? session.id);
     clearDraft(this.sessionCacheKey(session.id));
     clearStagedAttachments(this.sessionCacheKey(session.id));
     const state = this.getState();
@@ -1592,19 +1818,14 @@ export class SessionController {
     const machineId = selectedMachineId(state);
     const errorOwner = this.captureSessionErrorOwner(session);
     const selectionSeq = this.selectionSeq;
+    const original = state.pendingDialogs.find(dialog => dialog.dialogId === dialogId);
     try {
       const response = await close(session, machineId);
-      if (!this.isCurrentSessionSelection(session.id, machineId, selectionSeq)) return;
-      // When this call closed the dialog, its outcome is recorded right away so
-      // the card shows what the user gave; the daemon's dialog.closed event
-      // then finds the dialog already closed here and stays a no-op.
-      const outcome: ExtensionDialogOutcome | undefined = response.outcome;
-      if (outcome !== undefined) {
-        const dialog = this.getState().pendingDialogs.find((pending) => pending.dialogId === outcome.dialogId);
-        if (dialog !== undefined) this.recordClosedDialog({ dialog, reason: outcome.reason, ...(outcome.answer === undefined ? {} : { answer: outcome.answer }) });
+      const outcome = response.outcome;
+      if (original && outcome?.dialogId === dialogId) {
+        this.recordClosedDialog({ dialog: original, reason: outcome.reason, ...(outcome.answer === undefined ? {} : { answer: outcome.answer }) }, session.id, machineId);
       }
-      // Both outcomes carry the recomputed status, so no follow-up status
-      // request is needed to learn what the session's open dialogs are now.
+      if (!this.isCurrentSessionSelection(session.id, machineId, selectionSeq)) return;
       this.applyStatus(response.sessionStatus);
     } catch (error) {
       this.reportSessionError(session, machineId, error, errorOwner);
@@ -1948,9 +2169,11 @@ export class SessionController {
     }
   }
 
-  /** A pipeline run row restored from cachedPipelineRuns storage after a
-   * reload: register the pending start that routes its status / approve /
-   * revise sends against the still-running (or closed) run. */
+  /** A pipeline run row restored from the server pipeline-chat catalog after
+   * a reload: register the pending start that routes its status / approve /
+   * revise sends against the still-running (or closed) run, and index it for
+   * the event frames so the replayed memory renders into the row even if the
+   * frames arrived before the listing did. */
   private registerRestoredPipelineStart(session: ClientPendingStartSessionInfo, workspace: Workspace, machineId: string): void {
     const restored = isRestoredPipelineRunSession(session) ? session : undefined;
     if (restored === undefined) return;
@@ -1969,10 +2192,26 @@ export class SessionController {
       pipelineLaunchAttempted: true,
       pipelineRunId: restored.pipelineRunId,
       pipelineRestored: true,
+      pipelineHistoryId: restored.pipelineHistoryId,
     };
     this.pendingSessionStarts.set(session.id, pending);
-    this.showPipelineRunActivity(pending);
-    this.startPipelinePolling(pending);
+    if (pending.pipelineRunId !== undefined) this.registerPipelineRunRow(pending.pipelineRunId, pending);
+  }
+
+  /** Seed a catalog-restored pipeline row's chat with the goal line; the full
+   * transcript merges in via loadServerChat and the event replay rebuilds the
+   * live card line on the first frame. */
+  private restoreCachedChat(pending: PendingSessionStart, session: SessionInfo): void {
+    pending.pipelineLines = [];
+    if (session.firstMessage) {
+      // The catalog knows the original goal time. Keep this seed in memory
+      // until the stored row arrives, without creating a new message on reopen.
+      pending.pipelineLines.unshift({ ...textMessage("user", session.firstMessage), pipelineId: "goal",
+        pipelineOrder: Date.parse(session.created) * 1000, pipelineVersion: 0, meta: { timestamp: session.created } });
+    }
+    if (pending.pipelineSubmission && !pending.pipelineLines.some(row => row.pipelineId === "submission-pending")) {
+      this.appendPipelineLines(pending, [{ ...textMessage("system", "Submission not yet confirmed. Resend this goal to retry safely."), pipelineId: "submission-pending" }]);
+    }
   }
 
   private insertAndSelectPendingSession(session: ClientPendingStartSessionInfo, options?: { updateUrl?: boolean | undefined }): void {
@@ -1995,12 +2234,8 @@ export class SessionController {
     const state = this.getState();
     const pendingStart = this.pendingSessionStarts.get(session.id);
     const activity = options?.activity ?? state.sessionActivities[session.id] ?? (pendingStart !== undefined ? (pendingStart.pipeline === true ? pipelineLaunchPendingActivity(session.id) : creatingPendingSessionActivity(session.id, pendingStart.queuedSends.length)) : undefined);
-    const pipelineSeed = pendingStart?.pipeline === true
-      ? (pendingStart.pipelineLines
-        ?? (pendingStart.pipelineRestored === true && pendingStart.pipelineRunId !== undefined
-          ? [textMessage("system", `Reconnected to pipeline run · ${pendingStart.pipelineRunId} · decide on the run's cards`)]
-          : []))
-      : [];
+    if (pendingStart?.pipelineRestored === true && pendingStart.pipelineLines === undefined) this.restoreCachedChat(pendingStart, session);
+    const pipelineSeed = pendingStart?.pipeline === true ? pendingStart.pipelineLines ?? [] : [];
     this.setState({
       sessions: options?.sessions ?? (state.sessions.some((candidate) => candidate.id === session.id) ? state.sessions : [session, ...state.sessions]),
       selectedSession: session,
@@ -2013,12 +2248,20 @@ export class SessionController {
       activity,
       pendingAsk: undefined,
       pendingDialogs: [],
-      closedDialogs: [],
+      closedDialogs: this.closedDialogsBySession.get(this.sessionCacheKey(session.id)) ?? [],
       availableThinkingLevels: [],
       treeDialog: undefined,
       ...(activity === undefined ? {} : { sessionActivities: { ...state.sessionActivities, [session.id]: activity } }),
       error: "",
     });
+    if (pendingStart?.pipelineRunId !== undefined) {
+      if (state.selectedSession?.id !== session.id) delete pendingStart.pipelineHistoryLoaded;
+      this.loadServerChat(pendingStart);
+      this.saveServerChat(pendingStart, []);
+      // The aggregated run-event stream is already open (constructor); render
+      // the replayed memory into this row now that its chat is seeded.
+      this.updatePipelineCardLine(pendingStart, pendingStart.pipelineRunId);
+    }
     // Re-selecting the row mid-startup re-establishes the constructing
     // session's subscription; the close above dropped it with the old selection.
     if (pendingStart?.backendSessionId !== undefined) this.connectPendingStartSocket(pendingStart);
@@ -2206,12 +2449,31 @@ export class SessionController {
   }
 
   private hasPendingStartFor(cwd: string, machineId: string): boolean {
-    return Array.from(this.pendingSessionStarts.values()).some((pending) => pending.cwd === cwd && pending.machineId === machineId);
+    // A discarded start is dead: its row was deleted and its create result is
+    // awaited only for cleanup. It must not hold this workspace's created-
+    // announcement park open — that gate keeps parked sessions out of every
+    // refresh, so a leaked discarded entry here strips open chats from the
+    // list for the rest of the page session.
+    // A pipeline start never creates a backend session (its row id is client-
+    // fabricated and the run launches over /api/pipeline-runs), so no
+    // session.created broadcast can ever belong to one. It stays in the map
+    // for the whole page session — including restored rows after a reload —
+    // so letting it hold this gate open parked every real created
+    // announcement for the workspace until the page died: relay successors
+    // and other-device sessions only appeared after a manual refresh
+    // (created-suppressed vanish-diag evidence 2026-11-30..12-02).
+    return Array.from(this.pendingSessionStarts.values()).some((pending) => pending.cwd === cwd && pending.machineId === machineId && !pending.discarded && pending.pipeline !== true);
   }
 
   private isSuppressedCreatedSession(session: SessionInfo, machineId: string): boolean {
     const suppressed = this.suppressedCreatedSessions.get(session.id);
-    return suppressed?.session.cwd === session.cwd && suppressed.machineId === machineId;
+    if (suppressed === undefined) return false;
+    if (suppressed.session.cwd !== session.cwd || suppressed.machineId !== machineId) return false;
+    if (Date.now() - suppressed.parkedAt > SUPPRESSED_CREATED_TTL_MS) {
+      this.suppressedCreatedSessions.delete(session.id);
+      return false;
+    }
+    return true;
   }
 
   private takeSuppressedCreatedSessionsFor(cwd: string, machineId: string, resolvedSessionId?: string): SessionInfo[] {
@@ -2323,7 +2585,7 @@ export class SessionController {
     const isCurrentWorkspace = state.selectedWorkspace?.path === session.cwd;
     if (isCurrentWorkspace && this.hasPendingStartFor(session.cwd, machineId)) {
       vanishDiag("created-suppressed", { sessionId: session.id, cwd: session.cwd, machineId });
-      this.suppressedCreatedSessions.set(session.id, { session, machineId });
+      this.suppressedCreatedSessions.set(session.id, { session, machineId, parkedAt: Date.now() });
       return;
     }
     // The event drives every already-loaded list for this workspace: the open
@@ -2392,20 +2654,27 @@ export class SessionController {
     this.recordClosedDialog({ dialog, reason, ...(answer === undefined ? {} : { answer }) });
   }
 
-  private recordClosedDialog(closed: ClosedExtensionDialog): void {
+  private recordClosedDialog(closed: ClosedExtensionDialog, sessionId = this.getState().selectedSession?.id, machine = selectedMachineId(this.getState())): void {
+    if (sessionId === undefined) return;
+    const key = machineSessionKey(machine, sessionId);
     const state = this.getState();
-    if (state.closedDialogs.some((entry) => entry.dialog.dialogId === closed.dialog.dialogId)) return;
-    this.setState({
-      pendingDialogs: state.pendingDialogs.filter((pending) => pending.dialogId !== closed.dialog.dialogId),
-      closedDialogs: [...state.closedDialogs, closed],
+    const visible = state.selectedSession?.id === sessionId && selectedMachineId(state) === machine;
+    const previous = this.closedDialogsBySession.get(key) ?? (visible ? state.closedDialogs : []);
+    if (previous.some(entry => entry.dialog.dialogId === closed.dialog.dialogId)) return;
+    const dialogs = [...previous, closed];
+    this.closedDialogsBySession.set(key, dialogs);
+    if (visible) this.setState({
+      pendingDialogs: state.pendingDialogs.filter(pending => pending.dialogId !== closed.dialog.dialogId),
+      closedDialogs: dialogs,
     });
   }
 
-  /** Drop a closed dialog's transient outcome card (e.g. the user dismissed it). */
   dismissClosedDialog(dialogId: string): void {
     const state = this.getState();
-    if (!state.closedDialogs.some((entry) => entry.dialog.dialogId === dialogId)) return;
-    this.setState({ closedDialogs: state.closedDialogs.filter((entry) => entry.dialog.dialogId !== dialogId) });
+    if (!state.selectedSession || !state.closedDialogs.some(entry => entry.dialog.dialogId === dialogId)) return;
+    const dialogs = state.closedDialogs.filter(entry => entry.dialog.dialogId !== dialogId);
+    this.closedDialogsBySession.set(this.sessionCacheKey(state.selectedSession.id), dialogs);
+    this.setState({ closedDialogs: dialogs });
   }
 
   private applyOpenedAsk(ask: PendingAskUser): void {
@@ -2903,48 +3172,29 @@ function pipelineCommandOf(queued: QueuedPendingSessionSend): "status" | "approv
   return undefined;
 }
 
-/** The view's open decision card as render state: fields read defensively
- * (the view is a loose record), decided/decisionPending resolved from the
- * pending row's local decision bookkeeping. */
-function pipelineCardOf(pending: PendingSessionStart, view: Record<string, unknown>): PipelineDecisionCard | undefined {
-  const record = optionalPipelineRecord(view, "card");
-  if (record === undefined) return undefined;
-  const questionId = record["questionId"];
-  const revision = record["revision"];
-  const artifactSha256 = record["artifactSha256"];
-  if (typeof questionId !== "string" || questionId === "" || typeof revision !== "number" || typeof artifactSha256 !== "string") return undefined;
-  const key = `${questionId}@${String(revision)}`;
-  const stage = record["stage"];
-  const artifact = record["artifact"];
+/** The registry card as render state; decided/decisionPending resolved from
+ * this client's decision bookkeeping. */
+function pipelineCardOf(memory: PipelineRunMemory | undefined): PipelineDecisionCard | undefined {
+  const card = memory?.card;
+  if (card === undefined) return undefined;
+  const key = `${card.questionId}@${String(card.revision)}`;
   return {
-    questionId,
-    artifactSha256,
-    revision,
-    ...(typeof stage === "string" ? { stage } : {}),
-    ...(typeof artifact === "string" ? { artifact } : {}),
-    decided: (pending.pipelineDecidedKeys ?? []).includes(key),
-    decisionPending: pending.pipelineDecideInFlight === key,
+    questionId: card.questionId,
+    ...(card.artifactSha256 === undefined ? {} : { artifactSha256: card.artifactSha256 }),
+    revision: card.revision,
+    ...(card.stage === undefined ? {} : { stage: card.stage }),
+    decided: card.decidedKeys.includes(key),
+    decisionPending: card.decideInFlight === key,
   };
 }
 
-/** Human line for the run-status CLI view: live phase (+ card revision) or
- * the terminal close status. */
-function pipelineStatusSummary(view: Record<string, unknown>): string {
-  const phase = typeof view["phase"] === "string" ? view["phase"] : "UNKNOWN";
-  const closeStatus = typeof view["closeStatus"] === "string" ? view["closeStatus"] : undefined;
-  const card = optionalPipelineRecord(view, "card");
-  const revision = card !== undefined && typeof card["revision"] === "number" ? ` · card rev ${String(card["revision"])}` : "";
-  return `${phase}${closeStatus === undefined ? "" : ` (${closeStatus})`}${revision}`;
-}
-
-/** The optional Record-valued field of a response payload, or undefined. */
-function optionalPipelineRecord(payload: Record<string, unknown>, key: string): Record<string, unknown> | undefined {
-  const value = payload[key];
-  return isPlainPipelineRecord(value) ? value : undefined;
-}
-
-function isPlainPipelineRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
+/** Human status line rendered from the run's event-stream memory: live phase
+ * (+ worker-dispatch queue detail) or the terminal close status. */
+function pipelineStatusSummary(memory: PipelineRunMemory | undefined): string {
+  const phase = memory !== undefined && memory.phase !== "" ? memory.phase : "UNKNOWN";
+  const closeStatus = memory?.lifecycle === "finished" ? memory.closeStatus ?? "unknown" : undefined;
+  const queue = memory?.detail;
+  return `${phase}${closeStatus === undefined ? "" : ` (${closeStatus})`}${queue === undefined ? "" : " · " + queue}`;
 }
 
 /** Human line for an approval receipt (accepted or rejected). */

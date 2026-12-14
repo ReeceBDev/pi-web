@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { ASK_USER_TEXT_MAX_LENGTH, EXTENSION_DIALOG_TEXT_MAX_LENGTH, SESSION_NOTIFICATION_LIMIT, SESSION_NOTIFICATION_MESSAGE_BYTES, SESSION_UNREAD_CATALOG_ID_MAX_LENGTH } from "../../../shared/apiTypes";
-import { parseAskUserCloseResponse, parseAuthProvidersResponse, parseCommandResult, parseExtensionDialogCloseResponse, parseFileContentResponse, parseFileSuggestion, parseMachineRuntime, parseMessagePage, parseOAuthFlowState, parsePiPackageMutationResponse, parsePiPackagesResponse, parsePiWebConfigResponse, parsePiWebPluginsResponse, parsePiWebRuntimeResponse, parsePiWebStatusResponse, parseProjectCatalog, parseRealtimeStreamEvent, parseSessionBulkArchiveResponse, parseSessionBulkDeleteArchivedResponse, parseSessionCleanupExecuteResponse, parseSessionCleanupPreviewResponse, parseSessionInfo, parseSessionModelCatalogResponse, parseSessionNotificationInboxEvent, parseSessionNotificationInboxSnapshot, parseSessionStartupProgressEvent, parseSessionStatus, parseSessionStreamSnapshot, parseSessionTreeForkResult, parseSessionTreeNavigateResult, parseSessionTreeSnapshot, parseSessionUnreadCatalogSnapshot, parseSessionUnreadEvent, parseSlashCommand, parseWorkspace, parseWorkspaceProviderResolution } from "./parsers";
+import { parseAskUserCloseResponse, parseAuthProvidersResponse, parseCommandResult, parseExtensionDialogCloseResponse, parseFileContentResponse, parseFileSuggestion, parseMachineRuntime, parseMessagePage, parseOAuthFlowState, parsePiPackageMutationResponse, parsePiPackagesResponse, parsePiWebConfigResponse, parsePiWebPluginsResponse, parsePiWebRuntimeResponse, parsePiWebStatusResponse, parseProjectCatalog, parseRealtimeStreamEvent, parseSessionBulkArchiveResponse, parseSessionBulkDeleteArchivedResponse, parseSessionCleanupExecuteResponse, parseSessionCleanupPreviewResponse, parseSessionInfo, parseSessionModelCatalogResponse, parseSessionNotificationInboxEvent, parseSessionNotificationInboxSnapshot, parseSessionStartupProgressEvent, parseSessionRowColorEvent, parseSessionRowColorsSnapshot, parseSessionStatus, parseSessionStreamSnapshot, parseSessionTreeForkResult, parseSessionTreeNavigateResult, parseSessionTreeSnapshot, parseSessionUnreadCatalogSnapshot, parseSessionUnreadEvent, parseSlashCommand, parseWorkspace, parseWorkspaceProviderResolution } from "./parsers";
 
 describe("API parsers", () => {
   it("preserves interactive API-key flow hints and defaults providers without one", () => {
@@ -369,6 +369,32 @@ describe("API parsers", () => {
 
   it("rejects a session stream snapshot without a numeric seq", () => {
     expect(() => parseSessionStreamSnapshot({ partial: null })).toThrow("Expected number field: seq");
+  });
+
+  it("strictly parses session row color snapshots and events (rbowen row-marker)", () => {
+    expect(parseSessionRowColorsSnapshot({ colors: { "session-1": "#5c1616", "session-2": "#0F5257" } })).toEqual({
+      colors: { "session-1": "#5c1616", "session-2": "#0F5257" },
+    });
+    expect(parseSessionRowColorEvent({ type: "sessions.rowColor", sessionId: "session-1", color: "#5c1616" })).toEqual({
+      type: "sessions.rowColor",
+      sessionId: "session-1",
+      color: "#5c1616",
+    });
+    expect(parseSessionRowColorEvent({ type: "sessions.rowColor", sessionId: "session-1", color: null })).toEqual({
+      type: "sessions.rowColor",
+      sessionId: "session-1",
+      color: null,
+    });
+  });
+
+  it("rejects malformed session row color payloads (rbowen row-marker)", () => {
+    expect(() => parseSessionRowColorsSnapshot({ colors: { "session-1": "red" } })).toThrow("#rrggbb");
+    expect(() => parseSessionRowColorsSnapshot({ colors: { "session-1": 42 } })).toThrow("#rrggbb");
+    expect(() => parseSessionRowColorsSnapshot({ colors: { ["s".repeat(513)]: "#5c1616" } })).toThrow("session id");
+    expect(() => parseSessionRowColorsSnapshot({ colors: "nope" })).toThrow("colors record");
+    expect(() => parseSessionRowColorEvent({ type: "sessions.rowColor", sessionId: "session-1", color: "#5c161" })).toThrow("#rrggbb");
+    expect(() => parseSessionRowColorEvent({ type: "sessions.rowColor", sessionId: "", color: null })).toThrow("sessionId");
+    expect(() => parseSessionRowColorEvent({ type: "sessions.unread", sessionId: "session-1", color: null })).toThrow("Invalid session row color event type");
   });
 
   it("strictly parses unread snapshots and identity-matched deltas", () => {

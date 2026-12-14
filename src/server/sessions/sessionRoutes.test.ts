@@ -1,4 +1,7 @@
 import { resolve } from "node:path";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { once } from "node:events";
 import Fastify, { type FastifyInstance } from "fastify";
 import fastifyWebsocket from "@fastify/websocket";
@@ -31,6 +34,7 @@ import type {
   SessionTreeNavigateResult,
 } from "../../shared/apiTypes.js";
 import { SessionEventHub } from "../realtime/sessionEventHub.js";
+import { SessionRowColorStore } from "./sessionRowColorStore.js";
 import { PiSessionService, type PiSessionManagerGateway } from "./piSessionService.js";
 import { testModelRuntime } from "./piSessionService.testSupport.js";
 import { SessionNotificationStore } from "./sessionNotificationStore.js";
@@ -58,6 +62,7 @@ beforeEach(async () => {
 afterEach(async () => {
   await service.dispose();
   await app.close();
+  await Promise.all(rowColorRoots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
 });
 
 describe("session routes", () => {
@@ -1345,6 +1350,74 @@ describe("session routes", () => {
       await routeApp.close();
     }
   });
+  it("reads and writes daemon-owned row marks with a live broadcast (rbowen row-marker)", async () => {
+    const routeApp = Fastify({ logger: false });
+    await routeApp.register(fastifyWebsocket);
+    const service = new CapturingRouteSessionService();
+    const eventHub = new SessionEventHub();
+    const socket = new CapturingGlobalSocket();
+    eventHub.addGlobal(socket);
+    const store = new SessionRowColorStore(await tempRowColorStorePath());
+    await store.load();
+    registerSessionRoutes(routeApp, service, eventHub, store);
+
+    try {
+      const empty = await routeApp.inject({ method: "GET", url: "/sessions/row-colors" });
+      expect(empty.statusCode).toBe(200);
+      expect(empty.json()).toEqual({ colors: {} });
+
+      const marked = await routeApp.inject({ method: "PUT", url: "/sessions/session-1/row-color", payload: { color: "#5c1616" } });
+      expect(marked.statusCode).toBe(200);
+      expect(marked.json()).toEqual({ type: "sessions.rowColor", sessionId: "session-1", color: "#5c1616" });
+      expect(socket.sent).toContainEqual(JSON.stringify({ type: "sessions.rowColor", sessionId: "session-1", color: "#5c1616" }));
+
+      const cleared = await routeApp.inject({ method: "PUT", url: "/sessions/session-1/row-color", payload: {} });
+      expect(cleared.statusCode).toBe(200);
+      expect(cleared.json()).toEqual({ type: "sessions.rowColor", sessionId: "session-1", color: null });
+      expect(socket.sent.at(-1)).toBe(JSON.stringify({ type: "sessions.rowColor", sessionId: "session-1", color: null }));
+
+      const snapshot = await routeApp.inject({ method: "GET", url: "/sessions/row-colors" });
+      expect(snapshot.json()).toEqual({ colors: {} });
+    } finally {
+      await service.dispose();
+      await routeApp.close();
+    }
+  });
+
+  it("rejects invalid row mark colours with 400 (rbowen row-marker)", async () => {
+    const routeApp = Fastify({ logger: false });
+    await routeApp.register(fastifyWebsocket);
+    const service = new CapturingRouteSessionService();
+    const store = new SessionRowColorStore(await tempRowColorStorePath());
+    await store.load();
+    registerSessionRoutes(routeApp, service, new SessionEventHub(), store);
+
+    try {
+      const response = await routeApp.inject({ method: "PUT", url: "/sessions/session-1/row-color", payload: { color: "red" } });
+      expect(response.statusCode).toBe(400);
+      expect(store.snapshot()).toEqual({});
+    } finally {
+      await service.dispose();
+      await routeApp.close();
+    }
+  });
+
+  it("answers 503 for row mark routes when no store is wired (rbowen row-marker)", async () => {
+    const routeApp = Fastify({ logger: false });
+    await routeApp.register(fastifyWebsocket);
+    const service = new CapturingRouteSessionService();
+    registerSessionRoutes(routeApp, service, new SessionEventHub());
+
+    try {
+      const getResponse = await routeApp.inject({ method: "GET", url: "/sessions/row-colors" });
+      const putResponse = await routeApp.inject({ method: "PUT", url: "/sessions/session-1/row-color", payload: { color: "#5c1616" } });
+      expect(getResponse.statusCode).toBe(503);
+      expect(putResponse.statusCode).toBe(503);
+    } finally {
+      await service.dispose();
+      await routeApp.close();
+    }
+  });
 });
 
 class CapturingRouteSessionService implements SessionRouteService {
@@ -1688,4 +1761,21 @@ function idleStatus(lookup: SessionRouteRef): SessionStatus {
 
 function unusedRouteMethod(name: string): Error {
   return new Error(`Route test did not expect ${name} to be called`);
+}
+
+const rowColorRoots: string[] = [];
+
+async function tempRowColorStorePath(): Promise<string> {
+  const root = await mkdtemp(join(tmpdir(), "pi-web-row-colors-routes-"));
+  rowColorRoots.push(root);
+  return join(root, "session-row-colors.json");
+}
+
+class CapturingGlobalSocket {
+  readonly OPEN = 1;
+  readyState = 1;
+  readonly sent: string[] = [];
+  send(payload: string): void { this.sent.push(payload); }
+  terminate(): void { /* not used */ }
+  on(): undefined { return undefined; }
 }

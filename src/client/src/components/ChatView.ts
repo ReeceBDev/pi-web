@@ -8,7 +8,10 @@ import { groupChatMessages, summarizeChatGroup, type ChatGroup } from "../chatGr
 import { writeClipboardText } from "../clipboard";
 import { capturePrependScrollAnchor, PREPEND_RESTORE_SETTLE_FRAMES, restorePrependScrollAnchor, type PrependScrollAnchor } from "../chatScrollAnchoring";
 import { shouldRequestEarlierMessages } from "../chatHistoryLoading";
-import { ChatScrollController, distanceFromScrollBottom, findFirstVisibleArticle, isNearScrollBottom, type ChatAnchorScrollPosition, type ChatScrollRestoreResult } from "../chatScrollPosition";
+import { ChatScrollController, distanceFromScrollBottom, findFirstVisibleArticle, hasUsableScrollViewport, isNearScrollBottom, type ChatAnchorScrollPosition, type ChatScrollRestoreResult } from "../chatScrollPosition";
+
+/** rbowen (task-entry-newest-line): frames spent re-asserting the entry placement while late layout settles — the chat scroller sets overflow-anchor: none, so nothing else compensates drift above the viewport. Same window as the prepend restore. */
+const ENTRY_ALIGN_SETTLE_FRAMES = PREPEND_RESTORE_SETTLE_FRAMES;
 import type { AskUserSubmission, PendingAskUser, PendingExtensionDialog, QueuedSessionMessage, SessionActivity, SessionRef, SessionStatus, SessionWarningSeverity } from "../api";
 import type { ClosedExtensionDialog } from "../appState";
 import {
@@ -240,6 +243,13 @@ export class ChatView extends LitElement {
   private pendingScrollRestoreSessionId: string | undefined;
   private pendingScrollRestorePosition: ChatAnchorScrollPosition | undefined;
   private restoreScrollFrame: number | undefined;
+  /** rbowen (task-entry-newest-line): session still waiting for its post-entry newest-line placement; cleared by any user scroll. */
+  private entryAlignSessionId: string | undefined;
+  private entryAlignFrame: number | undefined;
+  private entryAlignLoopToken = 0;
+  private entryAlignSettleActive = false;
+  private lastEntryAlignScrollTop: number | undefined;
+  private entryAlignReleaseFrames: number[] = [];
   private prependRestoreToken = 0;
   @state() private loadMoreRequested = false;
   private readonly onViewportResize = () => {
@@ -300,6 +310,13 @@ export class ChatView extends LitElement {
     this.releaseImageZoomModal();
     this.prependRestoreToken += 1;
     if (this.restoreScrollFrame !== undefined) cancelAnimationFrame(this.restoreScrollFrame);
+    if (this.entryAlignFrame !== undefined) {
+      cancelAnimationFrame(this.entryAlignFrame);
+      this.entryAlignFrame = undefined;
+    }
+    this.entryAlignLoopToken += 1;
+    this.cancelEntryAlignReleaseFrames();
+    this.releaseEntryAlignSuppression(this.entryAlignLoopToken);
     if (this.loadMoreCheckFrame !== undefined) cancelAnimationFrame(this.loadMoreCheckFrame);
     if (this.scrollToBottomFrame !== undefined) cancelAnimationFrame(this.scrollToBottomFrame);
     if (this.scrollToOpenAskFrame !== undefined) {
@@ -331,10 +348,18 @@ export class ChatView extends LitElement {
     this.suppressLoadMoreRequests = false;
     this.pendingScrollRestoreSessionId = undefined;
     this.pendingScrollRestorePosition = undefined;
+    this.entryAlignSessionId = undefined;
+    this.entryAlignLoopToken += 1;
+    this.entryAlignSettleActive = false;
+    this.cancelEntryAlignReleaseFrames();
     this.prependRestoreToken += 1;
     if (this.restoreScrollFrame !== undefined) {
       cancelAnimationFrame(this.restoreScrollFrame);
       this.restoreScrollFrame = undefined;
+    }
+    if (this.entryAlignFrame !== undefined) {
+      cancelAnimationFrame(this.entryAlignFrame);
+      this.entryAlignFrame = undefined;
     }
     if (this.scrollToOpenAskFrame !== undefined) {
       cancelAnimationFrame(this.scrollToOpenAskFrame);
@@ -375,6 +400,10 @@ export class ChatView extends LitElement {
     if (!changed.has("sessionId") && openedAsk && this.pinnedToBottom) this.scrollToOpenAsk();
     else if (!changed.has("sessionId") && openedDialog && this.pinnedToBottom) this.scrollToOpenDialog();
     else if (!changed.has("sessionId") && (changed.has("messages") || changed.has("pendingAsk") || changed.has("pendingDialogs") || changed.has("closedDialogs")) && this.pinnedToBottom) this.scrollToBottom();
+    // rbowen (task-entry-newest-line): content that arrives after entry (first
+    // open with an empty cache, a refresh replacing a stale one, late layout)
+    // re-lands the newest line until the user scrolls on their own.
+    else if (!changed.has("sessionId") && (changed.has("messages") || changed.has("pendingAsk") || changed.has("pendingDialogs") || changed.has("closedDialogs")) && this.entryAlignSessionId === this.sessionId) this.scheduleEntryAlign();
     if (changed.has("messages") || changed.has("messageStart") || changed.has("messageTotal") || changed.has("hasMore") || changed.has("loadingMore")) this.scheduleConversationRailUpdate();
     if (changed.has("messages") || changed.has("messageStart") || changed.has("hasMore") || changed.has("loadingMore") || changed.has("pendingAsk") || changed.has("pendingDialogs") || changed.has("closedDialogs")) this.continuePendingScrollRestore();
     if (changed.has("messages") || changed.has("hasMore") || changed.has("loadingMore")) this.requestLoadMoreIfNeeded();
@@ -681,14 +710,14 @@ export class ChatView extends LitElement {
 
   private renderOpenAsk() {
     if (this.pendingAsk === undefined) return null;
-    return html`
+    return keyed(JSON.stringify([this.machineId, this.sessionId, this.pendingAsk.askId]), html`
       <ask-user-card
         data-scroll-anchor-id=${`ask:${this.pendingAsk.askId}`}
         .ask=${this.pendingAsk}
         .draftSessionId=${this.askDraftSessionId}
         .onSubmit=${this.onSubmitAsk}
       ></ask-user-card>
-    `;
+    `);
   }
 
   private renderExtensionDialogs() {
@@ -708,7 +737,7 @@ export class ChatView extends LitElement {
           ></extension-dialog-card>
         `,
       )}
-      ${open === undefined ? null : html`
+      ${open === undefined ? null : keyed(JSON.stringify([this.machineId, this.sessionId, open.dialogId]), html`
         <extension-dialog-card
           class="open-dialog-card"
           data-scroll-anchor-id=${`dialog:${open.dialogId}`}
@@ -719,7 +748,7 @@ export class ChatView extends LitElement {
         ${queuedCount > 0
           ? html`<p class="queued-dialogs" role="status">${String(queuedCount)} more extension ${queuedCount === 1 ? "dialog" : "dialogs"} queued</p>`
           : null}
-      `}
+      `)}
     `;
   }
 
@@ -996,6 +1025,10 @@ export class ChatView extends LitElement {
         .runId=${part.runId}
         .phase=${part.phase}
         .closeStatus=${part.closeStatus}
+        .detail=${part.detail}
+        .stale=${part.stale ?? false}
+        .delivery=${part.delivery}
+        .retry=${part.retry}
         .card=${part.card}
         .onDecide=${this.onPipelineDecide}
       ></pipeline-card>
@@ -1024,6 +1057,9 @@ export class ChatView extends LitElement {
 
   private onScroll() {
     if (this.userScrollActive()) this.userScrollUntil = Date.now() + 300;
+    // rbowen (task-entry-newest-line): an unsuppressed scroll event is a user
+    // scroll (wheel, drag, scrollbar, keys) — the entry placement is done.
+    if (!this.suppressScrollSave) this.entryAlignSessionId = undefined;
     this.imageLayoutScroll.reset();
     this.requestLoadMoreIfNeeded();
     this.updatePinnedToBottomFromScroll();
@@ -1038,6 +1074,7 @@ export class ChatView extends LitElement {
   }
 
   private onWheel(event: WheelEvent) {
+    this.entryAlignSessionId = undefined;
     if (event.deltaY < 0 && this.canScrollUp()) this.pinnedToBottom = false;
   }
 
@@ -1047,6 +1084,7 @@ export class ChatView extends LitElement {
   }
 
   private onTouchMove(event: TouchEvent) {
+    this.entryAlignSessionId = undefined;
     this.userScrollUntil = Date.now() + 400;
     const y = event.touches[0]?.clientY;
     if (this.touchStartY !== undefined && y !== undefined && y > this.touchStartY && this.canScrollUp()) this.pinnedToBottom = false;
@@ -1213,38 +1251,112 @@ export class ChatView extends LitElement {
     return true;
   }
 
-  /** rbowen (task-entry-scroll): entering an idle task puts the newest message at the top of the viewport, unpinned. */
+  /** rbowen (task-entry-newest-line): entering an idle task puts the newest message's top line at the top of the viewport; when the whole message fits the screen, the clamp lands the content end at the bottom instead — the scroller never rests past the last message in blank space. Unpins unless the clamp landed at the bottom. */
   private alignLastMessageToTop(): void {
     const chat = this.chat;
     const anchors = this.scrollAnchorElements();
     const last = anchors[anchors.length - 1];
     if (chat === undefined || last === undefined) return;
-    chat.scrollTop += last.getBoundingClientRect().top - chat.getBoundingClientRect().top;
+    const delta = last.getBoundingClientRect().top - chat.getBoundingClientRect().top;
+    const maxScrollTop = Math.max(0, chat.scrollHeight - chat.clientHeight);
+    chat.scrollTop = Math.min(chat.scrollTop + delta, maxScrollTop);
     this.syncScrollMetrics();
-    this.pinnedToBottom = false;
+    this.pinnedToBottom = this.isNearBottom();
+  }
+
+  /** rbowen (task-entry-newest-line): re-run the entry placement on a scheduled frame; skipped while a touch fling is still live. */
+  private scheduleEntryAlign(): void {
+    if (this.entryAlignFrame !== undefined) return;
+    this.entryAlignFrame = requestAnimationFrame(() => {
+      this.entryAlignFrame = undefined;
+      if (this.entryAlignSessionId !== this.sessionId || this.userScrollActive()) return;
+      this.runEntryAlignSettle();
+    });
+  }
+
+  /** rbowen (task-entry-newest-line): re-assert the entry placement for a bounded settle window. The chat scroller disables native scroll anchoring (overflow-anchor: none), so late layout above the viewport — images, code fonts, markdown settle — drifts the newest line after the placement write and nothing else corrects it; each frame recomputes from live rects until the window ends. Ends early at the first user scroll: unsuppressed scroll events clear the entry flag, and a scrollTop move we did not write (scrollbar, keys) is treated as user intent too. */
+  private runEntryAlignSettle(): void {
+    const token = ++this.entryAlignLoopToken;
+    let frames = 0;
+    let geometry: { scrollTop: number; scrollHeight: number; clientHeight: number } | undefined;
+    this.suppressScrollSave = true;
+    this.entryAlignSettleActive = true;
+    this.lastEntryAlignScrollTop = undefined;
+    const settle = () => {
+      const chat = this.chat;
+      if (token !== this.entryAlignLoopToken || this.entryAlignSessionId !== this.sessionId) {
+        this.releaseEntryAlignSuppression(token);
+        return;
+      }
+      if (chat === undefined || !hasUsableScrollViewport(chat)) {
+        // Nothing can be aligned in an unusable viewport; park the window — a
+        // later content change schedules a fresh one. Parking also keeps
+        // fake-timer test environments from draining a self-rescheduling frame
+        // chain that never ends.
+        this.releaseEntryAlignSuppression(token);
+        return;
+      }
+      if (!this.userScrollActive()) {
+        if (this.lastEntryAlignScrollTop !== undefined && chat.scrollTop !== this.lastEntryAlignScrollTop) {
+          this.entryAlignSessionId = undefined;
+          this.releaseEntryAlignSuppression(token);
+          return;
+        }
+        const next = { scrollTop: chat.scrollTop, scrollHeight: chat.scrollHeight, clientHeight: chat.clientHeight };
+        // Re-apply only when something actually moved — with stable geometry the
+        // placement is already held, and redundant writes would fight overlays
+        // and scroll listeners that must stay silent.
+        if (geometry?.scrollTop !== next.scrollTop || geometry.scrollHeight !== next.scrollHeight || geometry.clientHeight !== next.clientHeight) {
+          this.applyEntryScrollPosition();
+          this.lastEntryAlignScrollTop = chat.scrollTop;
+        }
+        geometry = next;
+      }
+      frames += 1;
+      if (frames < ENTRY_ALIGN_SETTLE_FRAMES) requestAnimationFrame(settle);
+      else this.releaseEntryAlignSuppression(token);
+    };
+    settle();
+  }
+
+  /** rbowen (task-entry-newest-line): release the settle window's scroll-save suppression once the placement's trailing scroll events drain, without clobbering a live prepend restore. The draining frames are token-checked before they schedule and canceled on removal — a frame scheduled past disconnection would resurface inside whatever requestAnimationFrame the environment installs later (happy-dom queues them across tests) and break the installer. */
+  private releaseEntryAlignSuppression(token: number): void {
+    if (token === this.entryAlignLoopToken) this.entryAlignSettleActive = false;
+    if (!this.isConnected) return;
+    this.entryAlignReleaseFrames.push(requestAnimationFrame(() => {
+      if (!this.isConnected || token !== this.entryAlignLoopToken || this.entryAlignSettleActive) return;
+      this.entryAlignReleaseFrames.push(requestAnimationFrame(() => {
+        if (token !== this.entryAlignLoopToken || this.entryAlignSettleActive) return;
+        if (!this.suppressLoadMoreRequests) this.suppressScrollSave = false;
+      }));
+    }));
+  }
+
+  /** rbowen (task-entry-newest-line): cancel release frames still pending for an abandoned window so they never fire after removal or session switch. */
+  private cancelEntryAlignReleaseFrames(): void {
+    for (const handle of this.entryAlignReleaseFrames) cancelAnimationFrame(handle);
+    this.entryAlignReleaseFrames = [];
+  }
+
+  /** rbowen (task-entry-scroll): entering a task lands on its newest content, never the previously saved reading position — an open ask or dialog aligned to the top, a live task pinned to the bottom following along, an idle task with its newest message's top line at the top of the screen (queued prompts count as live: the task is about to stream, so it must follow). */
+  private applyEntryScrollPosition(): void {
+    if (this.alignOpenAskToTop()) return;
+    if (this.alignOpenDialogToTop()) return;
+    if (this.isSessionLive() || (this.status?.pendingMessageCount ?? 0) > 0) {
+      this.handleScrollRestoreResult(this.sessionId, this.scrollController.scrollToBottom(this.chat));
+      return;
+    }
+    this.alignLastMessageToTop();
   }
 
   restoreScrollPosition() {
     const sessionId = this.sessionId;
+    this.entryAlignSessionId = sessionId;
     if (this.restoreScrollFrame !== undefined) cancelAnimationFrame(this.restoreScrollFrame);
     this.restoreScrollFrame = requestAnimationFrame(() => {
       this.restoreScrollFrame = undefined;
       if (this.sessionId !== sessionId) return;
-      this.withSuppressedScrollSave(() => {
-        // rbowen (task-entry-scroll): tabbing into a task lands on its newest
-        // content, never the previously saved reading position — an open ask
-        // or dialog aligned to the top, a live task pinned to the bottom
-        // following along, an idle task with its newest message at the top
-        // of the screen (queued prompts count as live: the task is about to
-        // stream, so it must follow).
-        if (this.alignOpenAskToTop()) return;
-        if (this.alignOpenDialogToTop()) return;
-        if (this.isSessionLive() || (this.status?.pendingMessageCount ?? 0) > 0) {
-          this.handleScrollRestoreResult(sessionId, this.scrollController.scrollToBottom(this.chat));
-          return;
-        }
-        this.alignLastMessageToTop();
-      });
+      this.runEntryAlignSettle();
     });
   }
 
@@ -1340,7 +1452,9 @@ export class ChatView extends LitElement {
       }
       requestAnimationFrame(() => {
         if (token !== this.prependRestoreToken) return;
-        this.suppressScrollSave = false;
+        // rbowen (task-entry-newest-line): an entry settle window may be holding
+        // suppression for its own loop — let its release win.
+        if (!this.entryAlignSettleActive) this.suppressScrollSave = false;
         this.suppressLoadMoreRequests = false;
       });
     };

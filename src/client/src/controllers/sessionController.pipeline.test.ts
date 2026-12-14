@@ -1,9 +1,12 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { initialAppState } from "../appState";
-import { createMemoryStorage } from "../cachedNewSessions";
-import { setPipelineRunStorageOverrideForTests } from "../cachedPipelineRuns";
+import type { AppState } from "../appState";
+import type { ChatLine } from "../components/shared";
+import type { PipelineRunEventStream } from "../pipelineRunEvents";
+import { serverPipelineRows } from "../pipelineRunCatalog";
+import type { PipelineApprovalBinding } from "../../../shared/pipelineApproval";
 import { SessionController, type SessionControllerDependencies } from "./sessionController";
-import { emptyTranscriptApi as defaultApi, emptyPage, FakeSocket, oldSession, status, workspace, type AppState } from "./sessionController.testSupport";
+import { emptyTranscriptApi as defaultApi, FakeSocket, oldSession, status, workspace, emptyPage } from "./sessionController.testSupport";
 
 /** Pipeline starts publish the pending row synchronously; one macrotask lets
  * the launch request and its state updates settle. */
@@ -11,16 +14,103 @@ async function flush(): Promise<void> {
   await new Promise((resolve) => setTimeout(resolve, 0));
 }
 
-function makeController(api: typeof defaultApi, initialState: AppState, deps: SessionControllerDependencies = {}): { controller: SessionController; state: AppState } {
+/** A well-formed artifact digest as the wire contract carries it (64 hex). */
+const SKETCH_SHA256 = "664ef46000aabbcc0011223344556677889900aabbccddeeff0011223344559";
+
+const execution = "01a1f777-e9fe-777d-b157-8cd6e797d35a";
+const binding: PipelineApprovalBinding = {
+  rootExecutionId: execution, targetExecutionId: execution, stage: "sketches",
+  questionId: "sketch-approval", revision: 1, artifactSha256: "a".repeat(64),
+};
+
+/** Test double for the run-event stream (the production default is
+ * openPipelineRunEventStream, one EventSource to /api/pipeline-runs/events).
+ * push() feeds one frame's data JSON to the controller, the same call the
+ * browser makes for every "transition" / "card" SSE event. */
+class FakePipelineEventStream implements PipelineRunEventStream {
+  constructor(private readonly onFrame: (data: string) => void) {}
+
+  push(frame: unknown): void {
+    this.onFrame(JSON.stringify(frame));
+  }
+
+  close(): void {
+    // The controller stops reading on dispose; the fake holds no resources.
+  }
+}
+
+/** One wire frame per the events contract served at /api/pipeline-runs/events:
+ * data JSON shaped {seq, eventId, ts, aggregate:{type:"projectRun", id}, payload}. */
+let frameSeq = 0;
+
+function frame(runId: string, payload: Record<string, unknown>): unknown {
+  frameSeq += 1;
+  return {
+    seq: frameSeq,
+    eventId: `evt-${String(frameSeq)}`,
+    ts: "2026-11-25T00:00:00.000Z",
+    aggregate: { type: "projectRun", id: runId },
+    payload,
+  };
+}
+
+function startedFrame(runId: string, to: string, detail?: string): unknown {
+  return frame(runId, { projectRunId: runId, from: "", to, reasonCode: "WorkflowStarted", lifecycle: "started", ...(detail === undefined ? {} : { detail }) });
+}
+
+function finishedFrame(runId: string, closeStatus: string): unknown {
+  return frame(runId, { projectRunId: runId, from: "MODULE_DESIGN", to: "CLOSED", reasonCode: closeStatus, lifecycle: "finished" });
+}
+
+function cardFrame(runId: string, state: "open" | "consumed" | "expired", revision = 1): unknown {
+  return frame(runId, {
+    kind: "card",
+    projectRunId: runId,
+    questionId: "sketch-approval",
+    revision,
+    state,
+    stage: "sketches",
+    ...(state === "open" ? { artifactSha256: SKETCH_SHA256 } : {}),
+  });
+}
+
+function makeController(api: typeof defaultApi, initialState: AppState, deps: SessionControllerDependencies = {}): { controller: SessionController; streams: FakePipelineEventStream[]; state: AppState } {
   let state = initialState;
+  const streams: FakePipelineEventStream[] = [];
   const controller = new SessionController(
     () => state,
     (patch) => { state = { ...state, ...patch }; },
     () => undefined,
     undefined,
-    { api, socket: new FakeSocket(), ...deps },
+    {
+      api,
+      socket: new FakeSocket(),
+      createPipelineEventStream: (onFrame) => {
+        const stream = new FakePipelineEventStream(onFrame);
+        streams.push(stream);
+        return stream;
+      },
+      ...deps,
+    },
   );
-  return { controller, get state() { return state; } };
+  return { controller, streams, get state() { return state; } };
+}
+
+function texts(state: AppState): string[] {
+  // Only the note lines; the run's card line is a pipelineCard part, not text.
+  return state.messages.flatMap((line) => line.parts[0]?.type === "text" ? [line.parts[0].text] : []);
+}
+
+function cardLineOf(state: AppState): ChatLine {
+  const line = state.messages.find((candidate) => candidate.parts[0]?.type === "pipelineCard");
+  if (line === undefined) throw new Error("pipeline card line missing");
+  return line;
+}
+
+function cardPartOf(state: AppState) {
+  const part = cardLineOf(state).parts[0];
+  if (part?.type !== "pipelineCard") throw new Error("pipeline card part missing");
+  return part;
 }
 
 describe("SessionController pipeline launches (+ New Work)", () => {
@@ -49,6 +139,26 @@ describe("SessionController pipeline launches (+ New Work)", () => {
     expect(calls).toEqual({ supervisorUnit: 0, supervisorCreateUnit: 0, startSession: 0, pipelineRun: 0 });
   });
 
+  it("seeds the run's card row on the launch ack, before any event frame arrives", async () => {
+    const api: typeof defaultApi = {
+      ...defaultApi,
+      pipelineRun: () => Promise.resolve({ ok: true, projectRunId: "run-42" }),
+    };
+    const harness = makeController(api, { ...initialAppState(), selectedWorkspace: workspace, sessions: [] });
+
+    await harness.controller.startSession({ pipeline: true });
+    await harness.controller.send("Build the flinger fix");
+    await flush();
+
+    // The ack alone plants the card row; no frame has been pushed yet.
+    const part = cardPartOf(harness.state);
+    expect(part.runId).toBe("run-42");
+    expect(part.card).toBeUndefined();
+    expect(part.phase).toBe("");
+    // One subscription total: the stream opened once, on the controller boot.
+    expect(harness.streams).toHaveLength(1);
+  });
+
   it("sends the first message to the pipeline route and renders the ack as a system note", async () => {
     const promptCalls: string[] = [];
     let pipelineRunCalls = 0;
@@ -72,11 +182,98 @@ describe("SessionController pipeline launches (+ New Work)", () => {
 
     expect(pipelineRunCalls).toBe(1);
     expect(promptCalls).toEqual([]);
-    expect(harness.state.messages.map((line) => `${line.role}:${line.parts[0]?.type === "text" ? line.parts[0].text : "?"}`)).toEqual([
-      "user:Build the flinger fix",
-      "system:Pipeline run started · run-42 · decision cards post here",
+    expect(texts(harness.state)).toEqual([
+      "Build the flinger fix",
+      "Pipeline run started · run-42 · decision cards post here",
     ]);
     expect(harness.state.clientQueuedSessionMessages[tempId ?? ""]).toBeUndefined();
+  });
+
+  it("makes the run appear on a started transition frame", async () => {
+    const api: typeof defaultApi = {
+      ...defaultApi,
+      pipelineRun: () => Promise.resolve({ ok: true, projectRunId: "run-42" }),
+    };
+    const harness = makeController(api, { ...initialAppState(), selectedWorkspace: workspace, sessions: [] });
+
+    await harness.controller.startSession({ pipeline: true });
+    await harness.controller.send("Build the flinger fix");
+    await flush();
+    const stream = harness.streams[0];
+    if (stream === undefined) throw new Error("pipeline event stream missing");
+
+    stream.push(startedFrame("run-42", "INTAKE"));
+
+    expect(texts(harness.state)).toContain("Pipeline phase · INTAKE");
+    expect(cardPartOf(harness.state).phase).toBe("INTAKE");
+  });
+
+  it("opens the decision card on a card frame", async () => {
+    const api: typeof defaultApi = {
+      ...defaultApi,
+      pipelineRun: () => Promise.resolve({ ok: true, projectRunId: "run-42" }),
+    };
+    const harness = makeController(api, { ...initialAppState(), selectedWorkspace: workspace, sessions: [] });
+
+    await harness.controller.startSession({ pipeline: true });
+    await harness.controller.send("Build the flinger fix");
+    await flush();
+    const stream = harness.streams[0];
+    if (stream === undefined) throw new Error("pipeline event stream missing");
+
+    stream.push(cardFrame("run-42", "open"));
+
+    const part = cardPartOf(harness.state);
+    expect(part.card?.questionId).toBe("sketch-approval");
+    expect(part.card?.revision).toBe(1);
+    expect(part.card?.stage).toBe("sketches");
+    expect(part.card?.artifactSha256).toBe(SKETCH_SHA256);
+  });
+
+  it("clears the decision card when a consumed card frame settles the question", async () => {
+    const api: typeof defaultApi = {
+      ...defaultApi,
+      pipelineRun: () => Promise.resolve({ ok: true, projectRunId: "run-42" }),
+    };
+    const harness = makeController(api, { ...initialAppState(), selectedWorkspace: workspace, sessions: [] });
+
+    await harness.controller.startSession({ pipeline: true });
+    await harness.controller.send("Build the flinger fix");
+    await flush();
+    const stream = harness.streams[0];
+    if (stream === undefined) throw new Error("pipeline event stream missing");
+
+    stream.push(cardFrame("run-42", "open"));
+    expect(cardPartOf(harness.state).card).toBeDefined();
+
+    stream.push(cardFrame("run-42", "consumed"));
+    expect(cardPartOf(harness.state).card).toBeUndefined();
+  });
+
+  it("closes the run on a finished transition frame", async () => {
+    const api: typeof defaultApi = {
+      ...defaultApi,
+      pipelineRun: () => Promise.resolve({ ok: true, projectRunId: "run-42" }),
+    };
+    const harness = makeController(api, { ...initialAppState(), selectedWorkspace: workspace, sessions: [] });
+
+    await harness.controller.startSession({ pipeline: true });
+    await harness.controller.send("Build the flinger fix");
+    await flush();
+    const stream = harness.streams[0];
+    if (stream === undefined) throw new Error("pipeline event stream missing");
+
+    stream.push(startedFrame("run-42", "INTAKE"));
+    stream.push(cardFrame("run-42", "open"));
+    stream.push(finishedFrame("run-42", "COMPLETED"));
+
+    expect(texts(harness.state)).toContain("Pipeline run closed · COMPLETED");
+    const part = cardPartOf(harness.state);
+    // The finished frame carries the terminal status; the phase keeps the
+    // last working phase (CLOSED is the closeStatus's business, not a phase).
+    expect(part.phase).toBe("INTAKE");
+    expect(part.closeStatus).toBe("COMPLETED");
+    expect(part.card).toBeUndefined();
   });
 
   it("keeps the launched chat when the user tabs away and back to the row", async () => {
@@ -88,10 +285,14 @@ describe("SessionController pipeline launches (+ New Work)", () => {
 
     await harness.controller.startSession({ pipeline: true });
     await flush();
-    const row = harness.state.selectedSession;
-    if (row === undefined) throw new Error("pending pipeline row missing");
     await harness.controller.send("Build the flinger fix");
     await flush();
+    // Capture the row AFTER the launch ack promoted it to its run id.
+    const row = harness.state.selectedSession;
+    if (row === undefined) throw new Error("pending pipeline row missing");
+    const stream = harness.streams[0];
+    if (stream === undefined) throw new Error("pipeline event stream missing");
+    stream.push(cardFrame("run-42", "open"));
 
     await harness.controller.selectSession(oldSession);
     await flush();
@@ -99,21 +300,18 @@ describe("SessionController pipeline launches (+ New Work)", () => {
     await flush();
 
     expect(harness.state.selectedSession?.id).toBe(row.id);
-    expect(harness.state.messages.map((line) => `${line.role}:${line.parts[0]?.type === "text" ? line.parts[0].text : "?"}`)).toEqual([
-      "user:Build the flinger fix",
-      "system:Pipeline run started · run-42 · decision cards post here",
+    expect(texts(harness.state)).toEqual([
+      "Build the flinger fix",
+      "Pipeline run started · run-42 · decision cards post here",
     ]);
+    // the card line survives the round trip from the in-memory run state
+    expect(cardPartOf(harness.state).card?.questionId).toBe("sketch-approval");
   });
 
-  it("answers a status command against the launched run without queueing", async () => {
-    const statusCalls: string[] = [];
+  it("answers a typed status send from the replayed event memory, and free text with the drives note", async () => {
     const api: typeof defaultApi = {
       ...defaultApi,
       pipelineRun: () => Promise.resolve({ ok: true, projectRunId: "run-42" }),
-      pipelineRunStatus: (runId) => {
-        statusCalls.push(runId);
-        return Promise.resolve({ ok: true, view: { phase: "AWAITING_SKETCH_APPROVAL", card: { revision: 2 } } });
-      },
     };
     const harness = makeController(api, { ...initialAppState(), selectedWorkspace: workspace, sessions: [] });
 
@@ -121,21 +319,52 @@ describe("SessionController pipeline launches (+ New Work)", () => {
     await flush();
     await harness.controller.send("Build the flinger fix");
     await flush();
+    // No frames yet: the memory only knows the run exists.
     await harness.controller.send("status");
     await flush();
+    expect(texts(harness.state)).toContain("Pipeline status · run-42 · UNKNOWN");
 
-    expect(statusCalls).toEqual(["run-42", "run-42"]); // immediate poll + the typed status
-    expect(harness.state.messages.map((line) => `${line.role}:${line.parts[0]?.type === "text" ? line.parts[0].text : "?"}`)).toEqual([
-      "user:Build the flinger fix",
-      "system:Pipeline run started · run-42 · decision cards post here",
-      "system:?", // the live decision-card line (card fields incomplete → idle card)
-      "user:status",
-      "system:Pipeline status · run-42 · AWAITING_SKETCH_APPROVAL · card rev 2",
-    ]);
+    const stream = harness.streams[0];
+    if (stream === undefined) throw new Error("pipeline event stream missing");
+    stream.push(startedFrame("run-42", "AWAITING_SKETCH_APPROVAL"));
+    stream.push(cardFrame("run-42", "open"));
+    await harness.controller.send("status");
+    await flush();
+    // The status reply renders from the event memory; no status poll happens.
+    expect(texts(harness.state)).toContain("Pipeline status · run-42 · AWAITING_SKETCH_APPROVAL");
+
+    // Free text is not a pipeline command: it gets the honest drives note.
+    await harness.controller.send("what about the build?");
+    await flush();
+    expect(texts(harness.state)).toContain("This chat drives the pipeline run · decide on the run's cards");
     expect(harness.state.clientQueuedSessionMessages[harness.state.selectedSession?.id ?? ""]).toBeUndefined();
   });
 
-  it("submits an approve decision and renders the receipt", async () => {
+  it("shows the original queue wait in the live card and in a typed status reply", async () => {
+    const detail = "Waiting for the first workflow task. Temporal reports no recent workflow poller on queue-a.";
+    const harness = makeController({
+      ...defaultApi,
+      pipelineRun: () => Promise.resolve({ ok: true, projectRunId: "run-42" }),
+    }, { ...initialAppState(), selectedWorkspace: workspace, sessions: [] });
+    try {
+      await harness.controller.startSession({ pipeline: true });
+      await harness.controller.send("Build the sample");
+      await flush();
+      const stream = harness.streams[0];
+      if (stream === undefined) throw new Error("pipeline event stream missing");
+      stream.push(startedFrame("run-42", "WAITING_FOR_WORKER", detail));
+      await flush();
+      await harness.controller.send("status");
+      await flush();
+      const parts = harness.state.messages.flatMap(message => message.parts);
+      expect(parts).toContainEqual(expect.objectContaining({ type: "pipelineCard", phase: "WAITING_FOR_WORKER", detail }));
+      expect(parts).toContainEqual(expect.objectContaining({ type: "text", text: "Pipeline status · run-42 · WAITING_FOR_WORKER · " + detail }));
+    } finally {
+      harness.controller.dispose();
+    }
+  });
+
+  it("submits a typed approve decision and renders the receipt", async () => {
     const decisions: [string, string][] = [];
     const api: typeof defaultApi = {
       ...defaultApi,
@@ -151,6 +380,10 @@ describe("SessionController pipeline launches (+ New Work)", () => {
     await flush();
     await harness.controller.send("Build the flinger fix");
     await flush();
+    const stream = harness.streams[0];
+    if (stream === undefined) throw new Error("pipeline event stream missing");
+    // A typed decide needs the open card memory the frames built.
+    stream.push(cardFrame("run-42", "open"));
     await harness.controller.send("approve");
     await flush();
 
@@ -159,7 +392,7 @@ describe("SessionController pipeline launches (+ New Work)", () => {
     expect(lastNote?.type === "text" && lastNote.text).toBe("Pipeline decision accepted · approve · dec-approve-1-x");
   });
 
-  it("renders a typed decision failure (no open card)", async () => {
+  it("renders a typed decision failure when the server rejects the decision", async () => {
     const api: typeof defaultApi = {
       ...defaultApi,
       pipelineRun: () => Promise.resolve({ ok: true, projectRunId: "run-42" }),
@@ -171,18 +404,93 @@ describe("SessionController pipeline launches (+ New Work)", () => {
     await flush();
     await harness.controller.send("Build the flinger fix");
     await flush();
-    await harness.controller.send("revise");
+    const stream = harness.streams[0];
+    if (stream === undefined) throw new Error("pipeline event stream missing");
+    stream.push(cardFrame("run-42", "open"));
+    await harness.controller.send("approve");
     await flush();
 
     const lastNote = harness.state.messages.at(-1)?.parts[0];
-    expect(lastNote?.type === "text" && lastNote.text).toBe("Pipeline decision failed · no-open-card");
+    expect(lastNote?.type === "text" && lastNote.text).toBe("Pipeline decision could not be confirmed · no-open-card");
   });
 
-  it("renders a failed launch and lets the next send retry", async () => {
+  it("approves from the card buttons after a card frame and marks the card decided", async () => {
+    const decisions: [string, string][] = [];
+    const api: typeof defaultApi = {
+      ...defaultApi,
+      pipelineRun: () => Promise.resolve({ ok: true, projectRunId: "run-9" }),
+      pipelineRunDecision: (runId, decision) => {
+        decisions.push([runId, decision]);
+        return Promise.resolve({ ok: true, receipt: { accepted: true, decision, decisionId: "dec-approve-1-x" } });
+      },
+    };
+    const harness = makeController(api, { ...initialAppState(), selectedWorkspace: workspace, sessions: [] });
+
+    await harness.controller.startSession({ pipeline: true });
+    await harness.controller.send("Create a simple hello world C# console application");
+    await flush();
+    const stream = harness.streams[0];
+    if (stream === undefined) throw new Error("pipeline event stream missing");
+    stream.push(cardFrame("run-9", "open"));
+
+    await harness.controller.submitPipelineDecision("approve", "run-9");
+    await flush();
+
+    expect(decisions).toEqual([["run-9", "approve"]]);
+    const lastNote = harness.state.messages.at(-1)?.parts[0];
+    expect(lastNote?.type === "text" && lastNote.text).toBe("Pipeline decision accepted · approve · dec-approve-1-x");
+    expect(cardPartOf(harness.state).card?.decided).toBe(true);
+  });
+
+  it("retries an unconfirmed decision from the card's retry state in memory", async () => {
+    const seen: unknown[] = [];
+    const api: typeof defaultApi = {
+      ...defaultApi,
+      pipelineRun: () => Promise.resolve({ ok: true, projectRunId: "run-approval" }),
+      pipelineRunDecision: (run, decision, card) => {
+        seen.push([run, decision, card]);
+        return seen.length === 1
+          ? Promise.reject(new Error("response lost"))
+          : Promise.resolve({ ok: true, receipt: { accepted: true, decision, decisionId: "durable" } });
+      },
+    };
+    const harness = makeController(api, { ...initialAppState(), selectedWorkspace: workspace, sessions: [] });
+    try {
+      await harness.controller.startSession({ pipeline: true });
+      await harness.controller.send("Repair the parser");
+      await flush();
+      const stream = harness.streams[0];
+      if (stream === undefined) throw new Error("pipeline event stream missing");
+      stream.push(cardFrame("run-approval", "open"));
+
+      // First decision is posted but its response is lost: the exact decision
+      // stays on the card as the retry payload.
+      await harness.controller.submitPipelineDecision("approve", "run-approval", binding);
+      await flush();
+      const lostNote = harness.state.messages.at(-1)?.parts[0];
+      expect(lostNote?.type === "text" && lostNote.text).toBe("Pipeline decision acknowledgement pending · response lost");
+      expect(cardPartOf(harness.state).retry).toMatchObject({ decision: "approve" });
+
+      // Retrying posts the same decision-ONLY submission again.
+      await harness.controller.submitPipelineDecision("approve", "run-approval", binding);
+      await flush();
+      expect(seen).toEqual([["run-approval", "approve", binding], ["run-approval", "approve", binding]]);
+      const receiptNote = harness.state.messages.at(-1)?.parts[0];
+      expect(receiptNote?.type === "text" && receiptNote.text).toBe("Pipeline decision accepted · approve · durable");
+      expect(cardPartOf(harness.state).retry).toBeUndefined();
+    } finally {
+      harness.controller.dispose();
+    }
+  });
+
+  it("retries a failed launch with the same submission identity and original goal", async () => {
+    const requestIds: string[] = [];
     let pipelineRunCalls = 0;
     const api: typeof defaultApi = {
       ...defaultApi,
-      pipelineRun: () => {
+      pipelineRun: (_repoPath, goal, requestId) => {
+        requestIds.push(requestId);
+        expect(goal).toBe("First attempt");
         pipelineRunCalls += 1;
         return pipelineRunCalls === 1
           ? Promise.resolve({ ok: false, reason: "temporal_unreachable", detail: "connect ECONNREFUSED 127.0.0.1:7233" })
@@ -199,12 +507,13 @@ describe("SessionController pipeline launches (+ New Work)", () => {
     const firstNote = harness.state.messages.at(-1)?.parts[0];
     expect(firstNote?.type === "text" && firstNote.text).toBe("Pipeline run failed · temporal_unreachable · connect ECONNREFUSED 127.0.0.1:7233");
 
-    await harness.controller.send("Second attempt");
+    await harness.controller.send("First attempt");
     await flush();
 
     expect(pipelineRunCalls).toBe(2);
-    const lastNote = harness.state.messages.at(-1)?.parts[0];
-    expect(lastNote?.type === "text" && lastNote.text).toBe("Pipeline run started · run-7 · decision cards post here");
+    expect(requestIds[0]).toMatch(/^[0-9a-f-]{36}$/);
+    expect(requestIds[1]).toBe(requestIds[0]);
+    expect(harness.state.messages.some((line) => line.parts[0]?.type === "text" && line.parts[0].text === "Pipeline run started · run-7 · decision cards post here")).toBe(true);
   });
 
   it("keeps the plain (+ Non-Sandboxed) flow on the backend session path", async () => {
@@ -245,167 +554,106 @@ describe("SessionController pipeline launches (+ New Work)", () => {
     expect(harness.state.selectedSession?.id).toBe("unit-session");
   });
 
-  it("restores a launched pipeline run row after a reload and keeps status working", async () => {
-    const storage = createMemoryStorage();
-    setPipelineRunStorageOverrideForTests(storage);
-    const statusCalls: string[] = [];
+  it("restores a launched pipeline run row after a reload from the server catalog", async () => {
+    const created = "2026-11-20T10:00:00.000Z";
     const api: typeof defaultApi = {
       ...defaultApi,
-      sessions: () => Promise.resolve([]),
+      sessions: () => Promise.resolve(serverPipelineRows([{ runId: "run-77", requestId: "req-77", cwd: workspace.path, goal: "Build the flinger", created }], workspace.path)),
       pipelineRun: () => Promise.resolve({ ok: true, projectRunId: "run-77" }),
-      pipelineRunStatus: (runId) => { statusCalls.push(runId); return Promise.resolve({ ok: true, view: { phase: "INTAKE" } }); },
     };
-    try {
-      const first = makeController(api, { ...initialAppState(), selectedWorkspace: workspace, sessions: [] });
-      await first.controller.startSession({ pipeline: true });
-      await flush();
-      await first.controller.send("Build the flinger");
-      await flush();
-      expect(first.state.activity?.detail).toContain("run-77");
-      first.controller.dispose(); // stop the launcher's poller before the reload leg
+    const first = makeController(api, { ...initialAppState(), selectedWorkspace: workspace, sessions: [] });
+    await first.controller.startSession({ pipeline: true });
+    await flush();
+    await first.controller.send("Build the flinger");
+    await flush();
+    expect(first.state.activity?.detail).toContain("run-77");
+    first.controller.dispose(); // stop the launcher's poller before the reload leg
 
-      // Reload: fresh controller (page state gone), same storage.
-      const second = makeController(api, { ...initialAppState(), selectedWorkspace: workspace, sessions: [] });
-      await second.controller.refreshCurrentWorkspaceSessions();
-      const restored = second.state.sessions.find((session) => session.id === "run-77");
-      if (restored === undefined) throw new Error("restored pipeline row missing");
-      expect(restored.firstMessage).toBe("Build the flinger");
-      expect(restored.cwd).toBe("/repo");
+    // Reload: fresh controller (page state gone), run rows come back from the
+    // server's durable chat catalog.
+    const second = makeController(api, { ...initialAppState(), selectedWorkspace: workspace, sessions: [] });
+    await second.controller.refreshCurrentWorkspaceSessions();
+    const restored = second.state.sessions.find((session) => session.id === "run-77");
+    if (restored === undefined) throw new Error("restored pipeline row missing");
+    expect(restored.firstMessage).toBe("Build the flinger");
+    expect(restored.cwd).toBe("/repo");
 
-      await second.controller.selectSession(restored);
-      const seededCard = second.state.messages.find((line) => line.parts[0]?.type === "pipelineCard");
-      expect(seededCard).toBeDefined(); // the live status card replaces the old reconnect note
-
-      await second.controller.send("status");
-      await flush();
-      expect(statusCalls).toEqual(["run-77", "run-77", "run-77"]); // launch poll, restore poll, typed status
-    } finally {
-      setPipelineRunStorageOverrideForTests(undefined);
-    }
+    await second.controller.selectSession(restored);
+    const stream = second.streams[0];
+    if (stream === undefined) throw new Error("pipeline event stream missing");
+    stream.push(startedFrame("run-77", "INTAKE"));
+    await flush();
+    await second.controller.send("status");
+    await flush();
+    expect(texts(second.state)).toContain("Pipeline status · run-77 · INTAKE");
+    second.controller.dispose();
   });
 
-  it("renders the live decision card from the status poll and approves from the card, not typed text", async () => {
-    const decisions: [string, string][] = [];
+  it("restores server messages when the browser chat cache is empty", async () => {
+    const run = "run-reopen", timestamp = "2026-11-20T16:00:00Z";
+    const saved = { role: "system" as const, pipelineId: "event-7", pipelineOrder: 7, meta: { timestamp }, parts: [{ type: "text" as const, text: "Worker finished writing src/main.ts" }] };
     const api: typeof defaultApi = {
       ...defaultApi,
-      pipelineRun: () => Promise.resolve({ ok: true, projectRunId: "run-9" }),
-      pipelineRunStatus: () => Promise.resolve({
-        ok: true,
-        view: { phase: "AWAITING_SKETCH_APPROVAL", card: { questionId: "sketch-approval", artifactSha256: "664e", revision: 1, stage: "sketches", artifact: "{\"goal\":\"hello world\"}" } },
-      }),
-      pipelineRunDecision: (runId, decision) => {
-        decisions.push([runId, decision]);
-        return Promise.resolve({ ok: true, receipt: { accepted: true, decision, decisionId: "dec-approve-1-x" } });
-      },
+      sessions: () => Promise.resolve(serverPipelineRows([{ runId: run, requestId: "request-1", cwd: workspace.path, goal: "Write the app", created: timestamp }], workspace.path)),
     };
-    const harness = makeController(api, { ...initialAppState(), selectedWorkspace: workspace, sessions: [] }, { pipelinePollMs: 5 });
+    const loaded: string[] = [];
+    const harness = makeController(api, { ...initialAppState(), selectedWorkspace: workspace, sessions: [] }, {
+      pipelineHistory: { load: id => { loaded.push(id); return Promise.resolve([saved]); }, save: () => Promise.resolve() },
+    });
     try {
-      await harness.controller.startSession({ pipeline: true });
-      await flush();
-      await harness.controller.send("Create a simple hello world C# console application");
-      await new Promise((resolve) => setTimeout(resolve, 30));
-
-      const cardLine = harness.state.messages.find((line) => line.parts[0]?.type === "pipelineCard");
-      if (cardLine === undefined) throw new Error("decision card line missing");
-      const part = cardLine.parts[0];
-      if (part?.type !== "pipelineCard" || part.card === undefined) throw new Error("card part missing");
-      expect(part.card.questionId).toBe("sketch-approval");
-      expect(part.card.artifact).toContain("hello world");
-
-      await harness.controller.submitPipelineDecision("approve");
-      await flush();
-
-      expect(decisions).toEqual([["run-9", "approve"]]);
-      const lastNote = harness.state.messages.at(-1)?.parts[0];
-      expect(lastNote?.type === "text" && lastNote.text).toBe("Pipeline decision accepted · approve · dec-approve-1-x");
-      const decidedPart = harness.state.messages.find((line) => line.parts[0]?.type === "pipelineCard")?.parts[0];
-      if (decidedPart?.type !== "pipelineCard" || decidedPart.card === undefined) throw new Error("card part missing after decide");
-      expect(decidedPart.card.decided).toBe(true);
-    } finally {
-      harness.controller.dispose();
-    }
+      await harness.controller.refreshCurrentWorkspaceSessions();
+      const row = harness.state.sessions.find(candidate => candidate.id === run);
+      if (!row) throw new Error("persisted chat missing from catalog");
+      await harness.controller.selectSession(row);
+      await vi.waitFor(() => { expect(harness.state.messages.some(line => line.pipelineId === saved.pipelineId && line.meta?.timestamp === timestamp)).toBe(true); });
+      expect(loaded).toEqual([run]);
+    } finally { harness.controller.dispose(); }
   });
 
-  it("notes phase transitions and stops polling once the run closes", async () => {
-    const views: Record<string, unknown>[] = [
-      { phase: "INTAKE" },
-      { phase: "MODULE_DESIGN" },
-      { phase: "CLOSED", closeStatus: "COMPLETED" },
-    ];
-    const statusCalls: string[] = [];
+  it("notes when the server chat history is unavailable on reopen", async () => {
+    const run = "run-offline", timestamp = "2026-11-20T16:00:00Z";
     const api: typeof defaultApi = {
       ...defaultApi,
-      pipelineRun: () => Promise.resolve({ ok: true, projectRunId: "run-11" }),
-      pipelineRunStatus: (runId) => {
-        statusCalls.push(runId);
-        return Promise.resolve({ ok: true, view: views[Math.min(statusCalls.length - 1, views.length - 1)] ?? {} });
-      },
+      sessions: () => Promise.resolve(serverPipelineRows([{ runId: run, requestId: "request-1", cwd: workspace.path, goal: "Write the app", created: timestamp }], workspace.path)),
     };
-    const harness = makeController(api, { ...initialAppState(), selectedWorkspace: workspace, sessions: [] }, { pipelinePollMs: 5 });
+    const harness = makeController(api, { ...initialAppState(), selectedWorkspace: workspace, sessions: [] }, {
+      pipelineHistory: { load: () => Promise.reject(new Error("server unreachable")), save: () => Promise.resolve() },
+    });
     try {
-      await harness.controller.startSession({ pipeline: true });
-      await harness.controller.send("Build the flinger fix");
-      await new Promise((resolve) => setTimeout(resolve, 80));
-      await flush();
-
-      const texts = harness.state.messages.map((line) => line.parts[0]?.type === "text" ? line.parts[0].text : "");
-      expect(texts).toContain("Pipeline phase · MODULE_DESIGN");
-      expect(texts).toContain("Pipeline run closed · COMPLETED");
-      const callsAfterClose = statusCalls.length;
-      await new Promise((resolve) => setTimeout(resolve, 30));
-      expect(statusCalls.length).toBe(callsAfterClose); // poller stopped on CLOSED
-    } finally {
-      harness.controller.dispose();
-    }
+      await harness.controller.refreshCurrentWorkspaceSessions();
+      const row = harness.state.sessions.find(candidate => candidate.id === run);
+      if (!row) throw new Error("persisted chat missing from catalog");
+      await harness.controller.selectSession(row);
+      await vi.waitFor(() => { expect(harness.state.error).toContain("Server chat history is unavailable"); });
+    } finally { harness.controller.dispose(); }
   });
 
-  it("stops polling a run whose workflow no longer exists instead of polling the ghost forever", async () => {
-    const statusCalls: string[] = [];
+  it("preserves the saved card timestamp when a live card arrives before its history page", async () => {
+    const run = "run-card-time", timestamp = "2026-11-19T14:33:22Z";
+    let finish: (rows: ChatLine[]) => void = () => { throw new Error("history was not requested"); };
+    const history = new Promise<ChatLine[]>(resolve => { finish = resolve; });
     const api: typeof defaultApi = {
       ...defaultApi,
-      pipelineRun: () => Promise.resolve({ ok: true, projectRunId: "run-12" }),
-      pipelineRunStatus: (runId) => {
-        statusCalls.push(runId);
-        return Promise.resolve({ ok: false, reason: "RUN_STATUS_FAILED", detail: "workflow not found for ID: run-12" });
-      },
+      sessions: () => Promise.resolve(serverPipelineRows([{ runId: run, requestId: "request-1", cwd: workspace.path, goal: "Write the app", created: timestamp }], workspace.path)),
     };
-    const harness = makeController(api, { ...initialAppState(), selectedWorkspace: workspace, sessions: [] }, { pipelinePollMs: 5 });
+    const harness = makeController(api, { ...initialAppState(), selectedWorkspace: workspace, sessions: [] }, {
+      pipelineHistory: { load: () => history, save: () => Promise.resolve() },
+    });
     try {
-      await harness.controller.startSession({ pipeline: true });
-      await harness.controller.send("Build the thing");
-      await new Promise((resolve) => setTimeout(resolve, 30));
-      await flush();
-
-      const texts = harness.state.messages.map((line) => line.parts[0]?.type === "text" ? line.parts[0].text : "");
-      expect(texts).toContain("Pipeline run not found · status polling stopped");
-      const callsAtStop = statusCalls.length;
-      await new Promise((resolve) => setTimeout(resolve, 30));
-      expect(statusCalls.length).toBe(callsAtStop); // no retries against a deleted workflow
-    } finally {
-      harness.controller.dispose();
-    }
-  });
-
-  it("keeps polling through transient status failures", async () => {
-    const statusCalls: string[] = [];
-    const api: typeof defaultApi = {
-      ...defaultApi,
-      pipelineRun: () => Promise.resolve({ ok: true, projectRunId: "run-13" }),
-      pipelineRunStatus: (runId) => {
-        statusCalls.push(runId);
-        return Promise.resolve({ ok: false, reason: "RUN_STATUS_FAILED", detail: "ConnectionRefused: temporal unreachable" });
-      },
-    };
-    const harness = makeController(api, { ...initialAppState(), selectedWorkspace: workspace, sessions: [] }, { pipelinePollMs: 5 });
-    try {
-      await harness.controller.startSession({ pipeline: true });
-      await harness.controller.send("Build the thing");
-      await new Promise((resolve) => setTimeout(resolve, 30));
-      const callsBefore = statusCalls.length;
-      await new Promise((resolve) => setTimeout(resolve, 30));
-      expect(statusCalls.length).toBeGreaterThan(callsBefore); // transient failure: poller keeps going
-    } finally {
-      harness.controller.dispose();
-    }
+      await harness.controller.refreshCurrentWorkspaceSessions();
+      const session = harness.state.sessions.find(candidate => candidate.id === run);
+      if (!session) throw new Error("saved chat missing");
+      await harness.controller.selectSession(session);
+      const shown = harness.state.messages.find(row => row.parts[0]?.type === "pipelineCard");
+      if (!shown) throw new Error("live card missing");
+      // The server's stored copy of the same card line lands late: the live
+      // card keeps its controls but takes the saved time and position.
+      finish([{ ...shown, meta: { timestamp }, pipelineOrder: Date.parse(timestamp) * 1000, pipelineVersion: 1 }]);
+      await vi.waitFor(() => {
+        const cards = harness.state.messages.filter(row => row.parts[0]?.type === "pipelineCard");
+        expect(cards).toHaveLength(1);
+        expect(cards[0]?.meta?.timestamp).toBe(timestamp);
+      });
+    } finally { harness.controller.dispose(); }
   });
 });
