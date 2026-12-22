@@ -15,7 +15,11 @@ export class HandoffBanner extends LitElement {
   @property({ attribute: false }) pending = false;
 
   override render() {
-    const failed = this.execution?.status === "error";
+    // The harness records the relay_handoff stop as an error-status tool result
+    // (block + terminate), so the status alone cannot tell failure from success;
+    // the recording confirmation text is the truth of whether the handoff landed.
+    const recorded = (this.execution?.resultText ?? "").startsWith("Handoff recorded");
+    const failed = this.execution?.status === "error" && !recorded;
     const state = this.pending ? "pending" : failed ? "failed" : "recorded";
     const label = this.pending ? "Recording handoff…" : failed ? "Handoff failed" : "Handoff recorded";
     const path = handoffPathFromArgs(this.execution?.args);

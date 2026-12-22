@@ -56,4 +56,12 @@ describe("HandoffBanner", () => {
     expect(root.querySelector("code.handoff-path")).toBeNull();
     expect(root.querySelector(".handoff-note")).toBeNull();
   });
+
+  it("renders a blocked-but-recorded handoff as recorded — the harness marks the stop as an error result", async () => {
+    const element = await mount({ ...recorded, status: "error" as const });
+    const root = rootOf(element);
+    expect(root.querySelector("strong")?.textContent).toContain("Handoff recorded");
+    expect(root.querySelector(".handoff.recorded")).not.toBeNull();
+    expect(root.querySelector(".handoff.failed")).toBeNull();
+  });
 });
