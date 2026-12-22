@@ -106,6 +106,36 @@ describe("groupChatMessages", () => {
       text("assistant", "answer"),
     ], 8)[0]).toMatchObject({ kind: "group", startIndex: 8, endIndex: 9 });
   });
+
+  it("keeps the relay handoff out of event groups as its own banner message", () => {
+    const handoff = { type: "toolExecution" as const, toolCallId: "call-1", toolName: "relay_handoff", summary: "doc", status: "success" as const, resultText: "Handoff recorded" };
+    const messages: ChatLine[] = [
+      { role: "tool", parts: [{ type: "toolResult", toolName: "read", text: "ok", isError: false }] },
+      { role: "assistant", parts: [{ type: "thinking", text: "plan" }, { type: "text", text: "handing off" }] },
+      { role: "tool", parts: [handoff] },
+    ];
+
+    const groups = groupChatMessages(messages);
+    expect(groups).toHaveLength(3);
+    expect(groups[0]).toMatchObject({ kind: "group", startIndex: 0, endIndex: 1 });
+    expect(groups[1]).toMatchObject({ kind: "message", index: 1 });
+    expect(groups[2]).toMatchObject({ kind: "message", index: 2 });
+    const handoffLine = groups[2];
+    if (handoffLine?.kind !== "message") throw new Error("expected standalone handoff message");
+    expect(handoffLine.message.parts[0]).toEqual(handoff);
+  });
+
+  it("keeps an unmerged relay_handoff call readable too", () => {
+    const messages: ChatLine[] = [
+      { role: "assistant", parts: [{ type: "toolCall", toolName: "relay_handoff", summary: "doc" }] },
+    ];
+
+    const call = messages[0]?.parts[0];
+    if (call === undefined) throw new Error("expected the relay_handoff call part");
+    expect(groupChatMessages(messages)).toEqual([
+      { kind: "message", index: 0, message: { role: "assistant", parts: [call] } },
+    ]);
+  });
 });
 
 describe("summarizeChatGroup", () => {

@@ -68,5 +68,9 @@ function toolNameFromParts(parts: ChatPart[]): string | undefined {
 function isReadablePart(message: ChatLine, part: ChatPart): boolean {
   if (message.source === "compaction" || message.source === "branch_summary") return false;
   if (part.type === "skillInvocation" || part.type === "skillRead" || part.type === "image" || part.type === "askUserRecord") return true;
+  // rbowen (handoff-banner): the context relay handoff is the session's sign-off
+  // and must never sit inside a collapsed event group — it renders as its own
+  // banner, so seeing that a handoff happened needs no disclosure clicks.
+  if ((part.type === "toolCall" || part.type === "toolExecution") && part.toolName === "relay_handoff") return true;
   return part.type === "text" && (message.role === "user" || message.role === "assistant" || message.role === "system" || message.role === "bash");
 }

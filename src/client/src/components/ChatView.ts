@@ -28,6 +28,7 @@ import type { ChatLine, ChatPart } from "./shared";
 import { chatStyles, renderSessionWarningIcon } from "./shared";
 import "./AskUserCard";
 import "./ExtensionDialogCard";
+import "./HandoffBanner";
 import "./PipelineCard";
 import type { PipelineDecideCallback } from "./PipelineCard";
 import type { ExtensionDialogAnswerCallback, ExtensionDialogCancelCallback, ExtensionDialogDismissCallback } from "./ExtensionDialogCard";
@@ -1038,6 +1039,8 @@ export class ChatView extends LitElement {
         .session=${{ id: this.sessionId, cwd: this.sessionCwd }} .machineId=${this.machineId}
       ></pi-web-transcript-image>`;
     }
+    if (part.type === "toolCall" && part.toolName === "relay_handoff") return html`<handoff-banner class="part" pending></handoff-banner>`;
+    if (part.type === "toolExecution" && part.toolName === "relay_handoff") return html`<handoff-banner class="part" .execution=${part}></handoff-banner>`;
     if (part.type === "toolCall") return html`<div class="part tool-line">▶ ${part.toolName}<span class="summary">${part.summary}</span></div>`;
     if (part.type === "toolExecution") return html`<tool-execution-view class="part" .execution=${part}></tool-execution-view>`;
     if (part.type === "toolResult") return html`
