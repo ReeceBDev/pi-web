@@ -318,24 +318,6 @@ describe("reply_to_user chat rendering", () => {
     ]);
   });
 
-  it("strips the plaintext prime from six-key reply arguments", () => {
-    const primedCall = { type: "toolCall", id: "reply-2", name: "reply_to_user", arguments: {
-      output: "plaintext",
-      summary: "plaintext Deploy went green in four minutes.",
-      problems: "plaintext none",
-      remaining: "plaintext say the word and it lands.",
-      "things we missed": "plaintext none",
-      "target audience": "senior lead architect dev",
-    } };
-    const primedResult = { role: "toolResult", toolCallId: "reply-2", toolName: "reply_to_user", content: [{ type: "text", text: "Reply delivered." }], isError: false };
-    expect(normalizeMessages([
-      { role: "assistant", content: [primedCall] },
-      primedResult,
-    ])).toEqual([
-      { role: "assistant", parts: [{ type: "text", text: "Deploy went green in four minutes.\n\nRemaining:\n- say the word and it lands." }] },
-    ]);
-  });
-
   it("renders the reply text as the whole message when the assistant wrote no text", () => {
     expect(normalizeMessages([
       { role: "assistant", content: [replyCall] },
@@ -351,6 +333,24 @@ describe("reply_to_user chat rendering", () => {
       replyResult,
     ])).toEqual([
       { role: "assistant", parts: [{ type: "text", text: "5 + 5 is 10." }] },
+    ]);
+  });
+
+  it("skips a same-message reply that re-words the message's own text", () => {
+    expect(normalizeMessages([
+      { role: "assistant", content: [{ type: "text", text: "The gate holds every declared feature inside some `criterion`'s statement (normalized containment)." }, { ...replyCall, arguments: { output: "plaintext", text: "The gate holds every declared feature inside some criterion statement (normalized containment)." } }] },
+      replyResult,
+    ])).toEqual([
+      { role: "assistant", parts: [{ type: "text", text: "The gate holds every declared feature inside some `criterion`'s statement (normalized containment)." }] },
+    ]);
+  });
+
+  it("still appends a same-message reply that is a different text", () => {
+    expect(normalizeMessages([
+      { role: "assistant", content: [{ type: "text", text: "Checked the registry store: it holds the digests." }, replyCall] },
+      replyResult,
+    ])).toEqual([
+      { role: "assistant", parts: [{ type: "text", text: "Checked the registry store: it holds the digests." }, { type: "text", text: "5 + 5 is 10." }] },
     ]);
   });
 
@@ -371,6 +371,16 @@ describe("reply_to_user chat rendering", () => {
       replyResult,
     ])).toEqual([
       { role: "assistant", parts: [{ type: "text", text: "Answer: 5 + 5 is 10." }] },
+    ]);
+  });
+
+  it("skips the fold when the reply re-words the preceding text", () => {
+    expect(normalizeMessages([
+      { role: "assistant", content: [{ type: "text", text: "The gate holds every declared feature inside some `criterion`'s statement (normalized containment)." }] },
+      { role: "assistant", content: [{ ...replyCall, arguments: { output: "plaintext", text: "The gate holds every declared feature inside some criterion statement (normalized containment)." } }] },
+      replyResult,
+    ])).toEqual([
+      { role: "assistant", parts: [{ type: "text", text: "The gate holds every declared feature inside some `criterion`'s statement (normalized containment)." }] },
     ]);
   });
 
@@ -400,7 +410,7 @@ describe("reply_to_user chat rendering", () => {
       { role: "assistant", content: [call] },
       { ...replyResult, toolCallId: "reply-2" },
     ])).toEqual([
-      { role: "assistant", parts: [{ type: "text", text: "Done.\n\nRemaining:\n- run tests\n- deploy" }] },
+      { role: "assistant", parts: [{ type: "text", text: "Done.\n\n**Remaining:**\n- run tests\n- deploy" }] },
     ]);
   });
 
@@ -410,7 +420,7 @@ describe("reply_to_user chat rendering", () => {
       { role: "assistant", content: [call] },
       { ...replyResult, toolCallId: "reply-3" },
     ])).toEqual([
-      { role: "assistant", parts: [{ type: "text", text: "Shipped.\n\nProblems:\n- gateway cached the old bundle\n\nThings we missed:\n- the staging check" }] },
+      { role: "assistant", parts: [{ type: "text", text: "Shipped.\n\n**Problems:**\n- gateway cached the old bundle\n\n**Things we missed:**\n- the staging check" }] },
     ]);
   });
 
@@ -432,6 +442,24 @@ describe("reply_to_user chat rendering", () => {
       { ...replyResult, toolCallId: "reply-5" },
     ])).toEqual([
       { role: "assistant", parts: [{ type: "text", text: "5 + 5 is 10." }] },
+    ]);
+  });
+
+  it("strips the plaintext prime from six-key reply arguments", () => {
+    const primedCall = { type: "toolCall", id: "reply-6", name: "reply_to_user", arguments: {
+      output: "plaintext",
+      summary: "plaintext Deploy went green in four minutes.",
+      problems: "plaintext none",
+      remaining: "plaintext say the word and it lands.",
+      "things we missed": "plaintext none",
+      "target audience": "senior lead architect dev",
+    } };
+    const primedResult = { role: "toolResult", toolCallId: "reply-6", toolName: "reply_to_user", content: [{ type: "text", text: "Reply delivered." }], isError: false };
+    expect(normalizeMessages([
+      { role: "assistant", content: [primedCall] },
+      primedResult,
+    ])).toEqual([
+      { role: "assistant", parts: [{ type: "text", text: "Deploy went green in four minutes.\n\n**Remaining:**\n- say the word and it lands." }] },
     ]);
   });
 });
