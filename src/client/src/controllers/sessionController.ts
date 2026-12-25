@@ -2298,6 +2298,10 @@ export class SessionController {
     const errorOwner = this.captureSessionErrorOwner(session, pending.originWorkspace);
     if (!this.isCurrentPendingStart(pending)) {
       this.setState({ clientQueuedSessionMessages: omitKey(this.getState().clientQueuedSessionMessages, tempId) });
+      // The user navigated away mid-create, so the live-view guard inside
+      // applyReleasedCreatedSessions will skip these chats; the call still
+      // writes the retained workspace's loaded per-workspace cache.
+      this.applyReleasedCreatedSessions(releasedCreatedSessions, pending.machineId);
       await this.flushQueuedPendingSends(cachedSession, pending.machineId, queuedSends, errorOwner);
       return;
     }
@@ -2413,7 +2417,7 @@ export class SessionController {
     const releasedCreatedSessions = this.takeSuppressedCreatedSessionsFor(pending.cwd, pending.machineId);
     const isCurrentPendingStart = this.isCurrentPendingStart(pending);
     if (wasDiscarded) {
-      if (isCurrentPendingStart) this.applyReleasedCreatedSessions(releasedCreatedSessions, pending.machineId);
+      this.applyReleasedCreatedSessions(releasedCreatedSessions, pending.machineId);
       return;
     }
     const message = errorMessage(error);
@@ -2424,6 +2428,7 @@ export class SessionController {
       // failure at that retained workspace scope so it is visible on return
       // without attributing it to the newer selection.
       this.browserErrors.report(workspaceBrowserErrorScope(pending.machineId, pending.originWorkspace.projectId, pending.originWorkspace.id), failureMessage);
+      this.applyReleasedCreatedSessions(releasedCreatedSessions, pending.machineId);
       return;
     }
     const state = this.getState();
@@ -2491,11 +2496,29 @@ export class SessionController {
   private applyReleasedCreatedSessions(sessions: readonly SessionInfo[], machineId: string): void {
     if (sessions.length === 0 || selectedMachineId(this.getState()) !== machineId) return;
     const state = this.getState();
-    if (state.selectedWorkspace === undefined) return;
+    // Every released chat must land everywhere its workspace is already
+    // loaded: the live list when this workspace is on screen, and the
+    // per-workspace cache a later navigation restores — a loaded workspace
+    // is never re-fetched on return. The release paths that ran while the
+    // user was on another workspace previously wrote neither surface, so
+    // chats parked during a slow "+ New Chat" (relay successors, other
+    // devices) were deleted from the park unapplied and stayed invisible
+    // until a full page refresh (created-suppressed journal evidence
+    // 2026-12-22..25, rbowen).
+    let cachedLists: Record<string, SessionInfo[]> | undefined;
+    for (const session of sessions) {
+      const cached = state.sessionsByWorkspacePath[session.cwd];
+      if (cached === undefined || cached.some((candidate) => candidate.id === session.id)) continue;
+      (cachedLists ??= { ...state.sessionsByWorkspacePath })[session.cwd] = [session, ...cached];
+    }
     const existingIds = new Set(state.sessions.map((session) => session.id));
-    const released = sessions.filter((session) => session.cwd === state.selectedWorkspace?.path && !existingIds.has(session.id));
-    if (released.length === 0) return;
-    this.setState({ sessions: [...released.reverse(), ...state.sessions] });
+    const releasedForView = sessions.filter((session) => session.cwd === state.selectedWorkspace?.path && !existingIds.has(session.id));
+    vanishDiag("created-released", { cwd: sessions[0]?.cwd, machineId, count: sessions.length, cached: cachedLists !== undefined, listed: releasedForView.length > 0 });
+    if (cachedLists === undefined && releasedForView.length === 0) return;
+    this.setState({
+      ...(cachedLists !== undefined ? { sessionsByWorkspacePath: cachedLists } : {}),
+      ...(releasedForView.length > 0 ? { sessions: [...releasedForView.reverse(), ...state.sessions] } : {}),
+    });
   }
 
   private mergePendingStartSessions(cwd: string, sessions: SessionInfo[], machineId: string): SessionInfo[] {

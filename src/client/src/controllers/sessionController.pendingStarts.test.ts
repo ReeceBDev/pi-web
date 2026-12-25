@@ -698,6 +698,116 @@ describe("SessionController pending starts", () => {
     expect(state.selectedSession?.id).toMatch(/^creating:/);
   });
 
+  it("lands a parked chat in the retained workspace cache when the create resolves elsewhere", async () => {
+    const otherWorkspace = { ...workspace, id: "workspace-2", projectId: "project-2", path: "/other-repo", label: "other-repo" };
+    const relaySuccessor: SessionInfo = { ...oldSession, id: "relay-successor", path: "/tmp/relay-successor.jsonl" };
+    const started: SessionInfo = { ...oldSession, id: "started-session", path: "/tmp/started-session.jsonl" };
+    const startRequest = deferred<SessionInfo>();
+    let state: AppState = {
+      ...initialAppState(),
+      selectedWorkspace: workspace,
+      sessions: [],
+      sessionsByWorkspacePath: { [workspace.path]: [oldSession] },
+    };
+    const api: typeof defaultApi = {
+      ...defaultApi,
+      startSession: () => startRequest.promise,
+    };
+    const controller = new SessionController(
+      () => state,
+      (patch) => { state = { ...state, ...patch }; },
+      () => undefined,
+      undefined,
+      { api, socket: new FakeSocket() },
+    );
+
+    const start = controller.startSession();
+    await flushPendingRowPublication();
+    // The relay successor's created announcement parks behind the in-flight
+    // create, then the user navigates to another workspace before the create
+    // settles. The workspace stays loaded, so on return its list comes from
+    // the cache: the release must land there, or the chat is invisible until
+    // a full page refresh (the 2026-12-22..25 vanish).
+    controller.applyGlobalEvent({ type: "session.created", session: relaySuccessor });
+    expect(state.sessions.map((session) => session.id)).not.toContain(relaySuccessor.id);
+
+    state = { ...state, selectedWorkspace: otherWorkspace, sessions: [], selectedSession: undefined };
+    startRequest.resolve(started);
+    await start;
+
+    expect(state.sessionsByWorkspacePath[workspace.path]?.map((session) => session.id)).toEqual([relaySuccessor.id, oldSession.id]);
+    expect(state.sessions).toEqual([]);
+  });
+
+  it("lands a parked chat in the retained workspace cache when the create fails elsewhere", async () => {
+    const otherWorkspace = { ...workspace, id: "workspace-2", projectId: "project-2", path: "/other-repo", label: "other-repo" };
+    const relaySuccessor: SessionInfo = { ...oldSession, id: "relay-successor", path: "/tmp/relay-successor.jsonl" };
+    const startRequest = deferred<SessionInfo>();
+    let state: AppState = {
+      ...initialAppState(),
+      selectedWorkspace: workspace,
+      sessions: [],
+      sessionsByWorkspacePath: { [workspace.path]: [oldSession] },
+    };
+    const api: typeof defaultApi = {
+      ...defaultApi,
+      startSession: () => startRequest.promise,
+    };
+    const controller = new SessionController(
+      () => state,
+      (patch) => { state = { ...state, ...patch }; },
+      () => undefined,
+      undefined,
+      { api, socket: new FakeSocket() },
+    );
+
+    const start = controller.startSession();
+    await flushPendingRowPublication();
+    controller.applyGlobalEvent({ type: "session.created", session: relaySuccessor });
+
+    state = { ...state, selectedWorkspace: otherWorkspace, sessions: [], selectedSession: undefined };
+    startRequest.reject(new Error("late backend failure"));
+    await start;
+
+    expect(state.sessionsByWorkspacePath[workspace.path]?.map((session) => session.id)).toEqual([relaySuccessor.id, oldSession.id]);
+    expect(state.sessions).toEqual([]);
+  });
+
+  it("mirrors released chats into the loaded workspace cache when they land in the live list", async () => {
+    const relaySuccessor: SessionInfo = { ...oldSession, id: "relay-successor", path: "/tmp/relay-successor.jsonl" };
+    const started: SessionInfo = { ...oldSession, id: "started-session", path: "/tmp/started-session.jsonl" };
+    const startRequest = deferred<SessionInfo>();
+    let state: AppState = {
+      ...initialAppState(),
+      selectedWorkspace: workspace,
+      sessions: [],
+      sessionsByWorkspacePath: { [workspace.path]: [oldSession] },
+    };
+    const api: typeof defaultApi = {
+      ...defaultApi,
+      startSession: () => startRequest.promise,
+    };
+    const controller = new SessionController(
+      () => state,
+      (patch) => { state = { ...state, ...patch }; },
+      () => undefined,
+      undefined,
+      { api, socket: new FakeSocket() },
+    );
+
+    // The user stays on the workspace: the released chat lands in the live
+    // list as before, and the per-workspace cache must mirror it so leaving
+    // and returning does not resurrect the pre-chat list.
+    const start = controller.startSession();
+    await flushPendingRowPublication();
+    controller.applyGlobalEvent({ type: "session.created", session: relaySuccessor });
+    startRequest.resolve(started);
+    await start;
+
+    expect(state.sessions.map((session) => session.id)).toContain(relaySuccessor.id);
+    expect(state.sessionsByWorkspacePath[workspace.path]?.map((session) => session.id)).toContain(relaySuccessor.id);
+  });
+
   it("keeps a selected session in the list across refreshes even while a stale announcement park targets it", async () => {
     const storage = new MemoryStorage();
     Object.defineProperty(globalThis, "localStorage", { value: storage, configurable: true });
