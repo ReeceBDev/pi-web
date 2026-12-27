@@ -90,6 +90,26 @@ describe("composer keyboard handling", () => {
     expect(editor.onSend).not.toHaveBeenCalled();
   });
 
+  it("sends steering on Enter while the session accepts steering, plain when idle", async () => {
+    const editor = await mount("enter");
+    press(editor, "Enter");
+    expect(editor.onSend).toHaveBeenCalledWith("Hello", undefined, undefined, undefined, undefined);
+
+    editor.canSteer = true;
+    await editor.updateComplete;
+    editor.replaceText("Hello");
+    press(editor, "Enter");
+    expect(editor.onSend).toHaveBeenCalledWith("Hello", "steer", undefined, undefined, undefined);
+  });
+
+  it("sends steering on Enter during compaction", async () => {
+    const editor = await mount("enter");
+    editor.isCompacting = true;
+    await editor.updateComplete;
+    press(editor, "Enter");
+    expect(editor.onSend).toHaveBeenCalledWith("Hello", "steer", undefined, undefined, undefined);
+  });
+
   it("ignores touch autocapitalization but accepts explicit Shift+Enter", async () => {
     const editor = await mount("shift+enter", true);
     press(editor, "Enter", { shiftKey: true });

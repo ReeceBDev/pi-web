@@ -491,7 +491,10 @@ export class PromptEditor extends LitElement {
       return true;
     }
     if (send) {
-      this.send(this.canSteer || this.isCompacting ? "followUp" : undefined);
+      // While busy, Enter steers: the message reaches the model at the next
+      // turn boundary instead of waiting for the whole run to end. The steer
+      // button sends the same thing explicitly.
+      this.send(this.canSteer || this.isCompacting ? "steer" : undefined);
       return true;
     }
     if (event.key === "Enter" && !event.ctrlKey && !event.metaKey && !event.altKey) {

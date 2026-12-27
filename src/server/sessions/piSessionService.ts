@@ -87,6 +87,8 @@ import { canonicalizeStoredCwd, cwdPathsEqual } from "../workingDirectory.js";
 import { readSessionHeaderSummary } from "./sessionFileHeader.js";
 import type { WorkspaceActivityService } from "../activity/workspaceActivityService.js";
 import { createAskUserToolDefinition, type AskUserInvocation, type AskUserToolDeps } from "./askUserTool.js";
+import { createSleepToolDefinition, type SleepInterruptReason, type SleepOutcome, type SleepToolDeps } from "./sleepTool.js";
+import { createBashSleepGuardExtension } from "./bashSleepGuard.js";
 import { PendingAskStore, renderAskUserAnswersText, type PendingAskCloseResult, type PendingAskOpenResult } from "./pendingAskStore.js";
 import { PendingExtensionDialogStore, type ExtensionDialogCancelReason } from "./pendingExtensionDialogStore.js";
 import { ExtensionDialogWaiters, effectiveExtensionDialogTimeoutMs, extensionDialogCancelValue } from "./extensionDialogWaiters.js";
@@ -517,6 +519,8 @@ export interface PiAgentSession {
   abortBranchSummary?(): void;
   abort(): Promise<void>;
   clearQueue(): { steering: string[]; followUp: string[] };
+  /** Queue a steering message, mirroring pi's `AgentSession.steer` (input handlers and template expansion run again on re-queue). */
+  steer(text: string): Promise<string>;
   getSteeringMessages(): readonly string[];
   getFollowUpMessages(): readonly string[];
   setModel(model: AgentModel): Promise<void>;
@@ -789,6 +793,7 @@ export function createPiWebCustomToolDefinitions(
   spawn?: SpawnSessionFn,
   subsessions?: SubsessionToolDeps,
   askUser?: AskUserToolDeps,
+  sleep?: SleepToolDeps,
 ) {
   return [
     createPiWebEditToolDefinition(cwd),
@@ -797,6 +802,9 @@ export function createPiWebCustomToolDefinitions(
     // Asking the user is not delegation: the questions land in the session the
     // user is already watching, so tracked children may ask too.
     ...(askUser === undefined ? [] : [createAskUserToolDefinition(askUser)]),
+    // The interruptible wait: it pairs with the bash-sleep-guard extension so
+    // agents never hold the run blind inside a bash sleep.
+    ...(sleep === undefined ? [] : [createSleepToolDefinition(sleep)]),
   ];
 }
 
@@ -994,6 +1002,7 @@ function createDefaultRuntimeFactory(
   spawn?: SpawnSessionFn,
   subsessions?: SubsessionToolDeps,
   askUser?: AskUserToolDeps,
+  sleep?: SleepToolDeps,
   appendSystemPromptSections: readonly string[] = [],
 ): PiWebCreateAgentSessionRuntimeFactory {
   const resourceLoaderOptions = piWebResourceLoaderOptions(appendSystemPromptSections);
@@ -1015,11 +1024,12 @@ function createDefaultRuntimeFactory(
     // context-relay extension's successor spawn). A relay successor started through here
     // becomes a hosted, interactive session — one writer on its file — instead of the
     // detached one-shot process that forked session trees (2026-11-21 incident).
-    const extensionFactories = spawn === undefined
-        ? builtinFactories
-        : [
-            ...builtinFactories,
-            {
+    const extensionFactories = [
+        ...builtinFactories,
+        // Bans bash/powershell sleep so agents wait via the interruptible sleep
+        // tool, notifications, or ending their turn — never a blind shell hold.
+        createBashSleepGuardExtension(),
+        ...(spawn === undefined ? [] : [{
                 name: "web-host-spawn",
                 builtin: true,
                 replaceable: false,
@@ -1051,7 +1061,7 @@ function createDefaultRuntimeFactory(
                             .catch((error: unknown) => { respond({ ok: false, error: String(error instanceof Error ? error.message : error) }); });
                     });
                 },
-            },
+            }]),
         ];
     const projectTrustRequiring = hasTrustRequiringProjectResources(cwd);
     const settingsManager = SettingsManager.create(cwd, agentDir, { projectTrusted: !projectTrustRequiring });
@@ -1089,7 +1099,7 @@ function createDefaultRuntimeFactory(
     services.diagnostics.push(...modelOptions.diagnostics);
     const resolvedDelegationToolsEnabled = delegationToolsEnabled
       ?? await sessionAllowsDelegationTools(sessionManager, sessionManagers);
-    const customTools = createPiWebCustomToolDefinitions(cwd, resolvedDelegationToolsEnabled, spawn, subsessions, askUser);
+    const customTools = createPiWebCustomToolDefinitions(cwd, resolvedDelegationToolsEnabled, spawn, subsessions, askUser, sleep);
     const result = await createAgentSessionFromServices({
       services,
       sessionManager,
@@ -1252,6 +1262,10 @@ export class PiSessionService implements SessionRouteService {
   private readonly deferredGeneratedSessionNames = new WeakMap<PiAgentSession, string>();
   private readonly compactionPromptQueues = new Map<string, QueuedPrompt[]>();
   private readonly compactionDrainTimers = new Map<string, NodeJS.Timeout>();
+  /** Sessions whose held compaction prompts must not auto-start a run; set by abort, cleared by the next user prompt. */
+  private readonly compactionQueueHolds = new Set<string>();
+  /** Parked sleep-tool waiters per session, resolved early when a user message is queued or the run is aborted. */
+  private readonly sleepWaiters = new Map<string, Set<(reason: SleepInterruptReason) => void>>();
   private readonly authLossWarnings = new Set<string>();
   /** Tracked subsession id -> the parent session id that spawned it. */
   private readonly subsessionParents = new Map<string, string>();
@@ -1351,6 +1365,9 @@ export class PiSessionService implements SessionRouteService {
         read: (parentSessionId, sessionId, query, parentSessionFile) => this.readSubsession(parentSessionId, sessionId, query, parentSessionFile),
       },
       deps.askUserEnabled === true ? { open: (input) => this.openAsk(input) } : undefined,
+      // Always offered: the bash-sleep-guard extension bans shell sleep, so the
+      // interruptible replacement must exist in every session.
+      { park: (sessionId, seconds, signal) => this.parkSleep(sessionId, seconds, signal) },
       deps.appendSystemPromptSections ?? [],
     );
     this.createAgentRuntime = deps.createAgentRuntime ?? defaultCreateAgentRuntime;
@@ -1523,6 +1540,9 @@ export class PiSessionService implements SessionRouteService {
     this.startupSessions.clear();
     this.activities.clear();
     this.compactionPromptQueues.clear();
+    this.compactionQueueHolds.clear();
+    for (const waiters of this.sleepWaiters.values()) for (const waiter of [...waiters]) waiter("abort");
+    this.sleepWaiters.clear();
     this.authLossWarnings.clear();
     this.subsessionParents.clear();
     this.subsessionChildren.clear();
@@ -1907,9 +1927,9 @@ export class PiSessionService implements SessionRouteService {
    * Record the user's answers to the session's open ask and hand them to the
    * model. The answers travel as a system-authored custom message rather than a
    * user message, so they are not attributed to the human in the transcript;
-   * they still wake an idle session (`triggerTurn`) and queue behind in-flight
-   * work (`deliverAs: "followUp"`), which is how the run that `ask_user`
-   * terminated continues.
+   * they still wake an idle session (`triggerTurn`) and steer in-flight work
+   * (`deliverAs: "steer"`), delivered at the run's next turn boundary so the
+   * conversation continues while the run that `ask_user` terminated works on.
    */
   async submitAsk(ref: PiSessionRef, askId: string, submission: AskUserSubmission): Promise<AskUserCloseResponse> {
     await this.assertWritable(ref);
@@ -1944,7 +1964,9 @@ export class PiSessionService implements SessionRouteService {
     this.publishAskClosed(session.sessionId, outcome);
     await this.runSessionEntryMutation(session, "deliver answers to your questions", () => session.sendCustomMessage(
       { customType: ASK_USER_ANSWERS_CUSTOM_TYPE, content: renderAskUserAnswersText(outcome), display: true, details: outcome },
-      { triggerTurn: true, deliverAs: "followUp" },
+      // Steer like queued user messages: answers land at the next turn
+      // boundary instead of waiting for the whole run to end.
+      { triggerTurn: true, deliverAs: "steer" },
     ));
     this.publishStatus(session);
     return { result: "closed", outcome, sessionStatus: this.statusFromSession(session) };
@@ -2428,7 +2450,8 @@ export class PiSessionService implements SessionRouteService {
    * Deliver a subsession-completion notice to the parent as a system-authored
    * custom message rather than a user message, so it is not attributed to the
    * human in the transcript. It still wakes an idle parent (`triggerTurn`) and
-   * queues behind in-flight work (`deliverAs: "followUp"`), preserving the
+   * queues behind in-flight work (`deliverAs: "steer"`, delivered at the next
+   * turn boundary), preserving the
    * established "queue if busy, send and act if idle" behavior.
    */
   private async notifyParentOfSubsession(parentId: string, childId: string, text: string): Promise<void> {
@@ -2449,7 +2472,7 @@ export class PiSessionService implements SessionRouteService {
   private async deliverSubsessionNotification(session: PiAgentSession, notification: DeferredSubsessionNotification): Promise<void> {
     await this.runSessionEntryMutation(session, "deliver a subsession notification", () => session.sendCustomMessage(
       { customType: SUBSESSION_NOTIFICATION_CUSTOM_TYPE, content: notification.text, display: true, details: { sessionId: notification.childId } },
-      { triggerTurn: true, deliverAs: "followUp" },
+      { triggerTurn: true, deliverAs: "steer" },
     ));
     this.publishStatus(session);
   }
@@ -2762,7 +2785,11 @@ export class PiSessionService implements SessionRouteService {
     this.assertTreeNavigationInactive(session, "send a prompt");
     this.maybeGenerateSessionName(session, promptText);
     const isQueued = session.isStreaming || session.isCompacting;
-    const behavior = isQueued ? requestedBehavior ?? "followUp" : undefined;
+    // Queued user messages steer by default: steering delivers at the next
+    // turn boundary (after the current tool batch), so the conversation
+    // continues mid-run instead of the message sitting until the whole run
+    // ends. An explicit "followUp" from the client still queues at run end.
+    const behavior = isQueued ? requestedBehavior ?? "steer" : undefined;
     if (isQueued && images.length === 0 && this.hasQueuedMessageText(session, promptText)) {
       this.publishActivity(session, "duplicate queued message ignored", "active");
       this.publishStatus(session);
@@ -2773,10 +2800,15 @@ export class PiSessionService implements SessionRouteService {
     // conversation has already moved past. Ignored duplicates skip this on
     // purpose: they must not void an ask posted after the queued original.
     await this.voidOpenAskForUserMessage(session);
+    // A real user prompt lifts the post-abort hold: from here on the held
+    // compaction prompts deliver into the user's own next run again.
+    this.compactionQueueHolds.delete(session.sessionId);
     if (session.isCompacting) {
-      this.enqueuePromptDuringCompaction(session, promptText, behavior ?? "followUp", images, echoUserMessage);
+      this.enqueuePromptDuringCompaction(session, promptText, behavior ?? "steer", images, echoUserMessage);
+      this.wakeSleepWaiters(session.sessionId, "message");
       return;
     }
+    if (isQueued) this.wakeSleepWaiters(session.sessionId, "message");
     void this.submitPrompt(session, promptText, behavior, images, echoUserMessage);
   }
 
@@ -3414,6 +3446,7 @@ export class PiSessionService implements SessionRouteService {
     await this.assertWritable(ref);
     const session = await this.getOrOpen(ref);
     this.clearCompactionPromptQueue(session.sessionId);
+    this.compactionQueueHolds.delete(session.sessionId);
     clearSessionQueue(session);
     this.publishStatus(session);
     return this.statusFromSession(session);
@@ -3430,12 +3463,22 @@ export class PiSessionService implements SessionRouteService {
     const active = this.activeForRef(ref);
     if (active === undefined) return;
     const sessionId = active.runtime.session.sessionId;
-    this.clearCompactionPromptQueue(sessionId);
+    // Stop stops the work, not the queue: prompts queued during compaction
+    // stay held (the hold blocks the drain from auto-starting a run) until the
+    // user's next message, and queued user messages stay queued. Clearing here
+    // silently discarded the user's typed-but-undelivered messages, which is
+    // not what stop means.
+    if (this.compactionPromptQueues.has(sessionId)) this.compactionQueueHolds.add(sessionId);
     // Arm the quiet flag before the unwind: the agent_end the abort triggers
     // must not record an unread completion. Cleared by this session's next
     // agent_start; error-failed turns and stop()/close paths never set it.
     this.userCancelledQuiet.set(sessionId, true);
-    clearSessionQueue(active.runtime.session);
+    // Queued user messages survive the stop: follow-ups move to steering so
+    // the next run delivers them at its first turn boundary, steering keeps
+    // its place. Waking parked sleeps first lets a sleeping run end on the
+    // stop instead of holding the unwind for the rest of its wait.
+    this.wakeSleepWaiters(sessionId, "abort");
+    preserveQueuedMessagesAsSteering(active.runtime.session);
     // Settle run-scoped dialogs now, at abort-request time: pi's agent loop
     // waits for a parked `tool_call` dialog handler before it can emit
     // `agent_end`, so leaving settlement to the `agent_end` observer would
@@ -3620,6 +3663,7 @@ export class PiSessionService implements SessionRouteService {
     this.workspaceActivity?.removeSession(sessionId, active.runtime.session.sessionManager.getCwd());
     this.clearAuthLossWarningsForSession(sessionId);
     this.clearCompactionPromptQueue(sessionId);
+    this.compactionQueueHolds.delete(sessionId);
     // Disarm subsession notification before teardown so the abort below cannot
     // emit a "stopped working" event that notifies the parent (e.g. on archive).
     // The parent/children link is kept so the parent can still see the child.
@@ -4337,6 +4381,11 @@ export class PiSessionService implements SessionRouteService {
       this.scheduleCompactionQueueDrain(sessionId, 100);
       return;
     }
+    // An abort that interrupted compaction must not auto-start a run with the
+    // held prompts: stop means the work stops and the queue stays pending. The
+    // hold lifts when the user's next prompt lands, and that run's drain then
+    // delivers the held prompts as steering into it.
+    if (this.compactionQueueHolds.has(sessionId) && !session.isStreaming) return;
 
     if (session.isStreaming) {
       const queued = this.takeCompactionPromptQueue(sessionId);
@@ -4351,6 +4400,45 @@ export class PiSessionService implements SessionRouteService {
     this.publishStatus(session);
     const submitted = this.submitPrompt(session, prompt.text, undefined, prompt.images, prompt.echoUserMessage ?? true);
     void submitted.finally(() => { this.scheduleCompactionQueueDrain(sessionId); });
+  }
+
+  /**
+   * Park a sleep-tool call for the requested seconds. Resolves early with an
+   * interrupted outcome when {@link wakeSleepWaiters} fires for this session
+   * (a queued user message or an abort) or the run's signal aborts, so a
+   * conversation can continue while the agent waits instead of the run holding
+   * blind for the whole duration like a bash sleep would.
+   */
+  private parkSleep(sessionId: string, seconds: number, signal: AbortSignal): Promise<SleepOutcome> {
+    const startedAt = Date.now();
+    const elapsed = () => Math.round((Date.now() - startedAt) / 1000);
+    return new Promise<SleepOutcome>((resolve) => {
+      const finish = (outcome: SleepOutcome) => {
+        clearTimeout(timer);
+        signal.removeEventListener("abort", onAbort);
+        const waiters = this.sleepWaiters.get(sessionId);
+        waiters?.delete(waiter);
+        if (waiters?.size === 0) this.sleepWaiters.delete(sessionId);
+        resolve(outcome);
+      };
+      const waiter = (reason: SleepInterruptReason) => { finish({ kind: "interrupted", reason, seconds: elapsed() }); };
+      const onAbort = () => { finish({ kind: "interrupted", reason: "abort", seconds: elapsed() }); };
+      const timer = setTimeout(() => { finish({ kind: "elapsed", seconds: elapsed() }); }, seconds * 1000);
+      timer.unref();
+
+      const waiters = this.sleepWaiters.get(sessionId) ?? new Set<(reason: SleepInterruptReason) => void>();
+      waiters.add(waiter);
+      this.sleepWaiters.set(sessionId, waiters);
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+  }
+
+  /** End every parked sleep for the session early, naming why. */
+  private wakeSleepWaiters(sessionId: string, reason: SleepInterruptReason): void {
+    const waiters = this.sleepWaiters.get(sessionId);
+    if (waiters === undefined) return;
+    this.sleepWaiters.delete(sessionId);
+    for (const waiter of [...waiters]) waiter(reason);
   }
 
   private takeCompactionPromptQueue(sessionId: string): QueuedPrompt[] {
@@ -5211,6 +5299,22 @@ function clearParentSessionHeader(sessionManager: PiSessionManager): void {
 
 function clearSessionQueue(session: PiAgentSession): void {
   session.clearQueue();
+}
+
+/**
+ * Keep the session's queued user messages queued across a stop: follow-ups
+ * re-queue as steering so the next run delivers them at its first turn
+ * boundary instead of appending them after it. Steering messages keep their
+ * place. Re-queued texts go back through pi's public steer path so the
+ * session-side mirror the status and dedup reads stays consistent; a text an
+ * input handler refuses on the way back is dropped rather than failing the
+ * stop.
+ */
+function preserveQueuedMessagesAsSteering(session: PiAgentSession): void {
+  const queued = session.clearQueue();
+  for (const text of [...queued.steering, ...queued.followUp]) {
+    void session.steer(text).catch(() => undefined);
+  }
 }
 
 function queuedMessagesFromSession(session: PiAgentSession, extraQueuedMessages: readonly QueuedPrompt[] = []): { kind: "steer" | "followUp"; text: string }[] {

@@ -164,7 +164,8 @@ export function fakeRuntime(sessionId = "session-1", patch: Partial<TestSession>
   const bindExtensionCalls: TestExtensionBindings[] = [];
   const listeners: ((event: unknown) => void)[] = [];
   let extensionUiContext = testExtensionUiContext;
-  const calls = { abort: 0, bindExtensions: bindExtensionCalls, clearQueue: 0, dispose: 0, prompt: promptCalls, reload: 0, sendCustomMessage: customMessageCalls };
+  const steerCalls: string[] = [];
+  const calls = { abort: 0, bindExtensions: bindExtensionCalls, clearQueue: 0, dispose: 0, prompt: promptCalls, reload: 0, sendCustomMessage: customMessageCalls, steer: steerCalls };
   const session: TestSession = {
     sessionId,
     sessionFile: `/tmp/${sessionId}.jsonl`,
@@ -224,6 +225,10 @@ export function fakeRuntime(sessionId = "session-1", patch: Partial<TestSession>
     clearQueue: () => {
       calls.clearQueue += 1;
       return { steering: [], followUp: [] };
+    },
+    steer: (text: string) => {
+      steerCalls.push(text);
+      return Promise.resolve("queued");
     },
     getSteeringMessages: () => [],
     getFollowUpMessages: () => [],

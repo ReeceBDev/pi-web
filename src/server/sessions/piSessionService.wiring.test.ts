@@ -50,7 +50,10 @@ describe("PiSessionService builtin extension factory wiring", () => {
       await expect(service.start(directory)).rejects.toThrow("capture-only session services");
       expect(captureServices).toHaveBeenCalledTimes(1);
       const options = captureServices.mock.calls[0]?.[0].resourceLoaderOptions;
-      expect(options?.extensionFactories).toBe(builtinFactories);
+      // The guard is appended after the builtins on every session, so the array is a fresh one, not the builtins array itself.
+      expect(options?.extensionFactories).not.toBe(builtinFactories);
+      expect(options?.extensionFactories?.slice(0, builtinFactories.length)).toEqual(builtinFactories);
+      expect(options?.extensionFactories?.at(-1)).toMatchObject({ name: "bash-sleep-guard", builtin: true, replaceable: false, hidden: true });
       expect(options?.eventBus).toBeDefined();
       if (sections.length === 0) {
         expect(options?.appendSystemPromptOverride).toBeUndefined();

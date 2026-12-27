@@ -372,8 +372,45 @@ describe("PiSessionService prompt, queue, and auth warnings", () => {
     await service.dispose();
   });
 
-  it("clears queued messages when aborting active work", async () => {
-    const fake = fakeRuntime("abort-session");
+  it("queues prompts as steering by default while the session streams", async () => {
+    const fake = fakeRuntime("steer-default-session", { isStreaming: true });
+    const service = new PiSessionService(new CapturingSessionEventHub(), {
+      agentDir: TEST_AGENT_DIR,
+      modelRuntime: testModelRuntime,
+      createAgentRuntime: runtimeCreator(fake.runtime),
+      sessionManager: sessionGateway([sessionRecord("steer-default-session")]),
+      heartbeatIntervalMs: 60_000,
+    });
+
+    await service.prompt(sessionRef("steer-default-session"), "Do this instead");
+
+    expect(fake.calls.prompt).toEqual([{ text: "Do this instead", options: { streamingBehavior: "steer" } }]);
+    await service.dispose();
+  });
+
+  it("keeps queued user messages pending when aborting active work", async () => {
+    const steeringMessages = ["adjust this turn"];
+    const followUpMessages = ["then do this"];
+    const fake = fakeRuntime("abort-session", {
+      isStreaming: true,
+      pendingMessageCount: 2,
+      getSteeringMessages: () => steeringMessages,
+      getFollowUpMessages: () => followUpMessages,
+    });
+    fake.session.clearQueue = () => {
+      fake.calls.clearQueue += 1;
+      const cleared = { steering: [...steeringMessages], followUp: [...followUpMessages] };
+      steeringMessages.length = 0;
+      followUpMessages.length = 0;
+      fake.session.pendingMessageCount = 0;
+      return cleared;
+    };
+    fake.session.steer = (text: string) => {
+      fake.calls.steer.push(text);
+      steeringMessages.push(text);
+      fake.session.pendingMessageCount = steeringMessages.length + followUpMessages.length;
+      return Promise.resolve("queued");
+    };
     const service = new PiSessionService(new CapturingSessionEventHub(), {
       agentDir: TEST_AGENT_DIR,
       modelRuntime: testModelRuntime,
@@ -385,14 +422,32 @@ describe("PiSessionService prompt, queue, and auth warnings", () => {
     await service.status(sessionRef("abort-session"));
     await service.abort(sessionRef("abort-session"));
 
+    // The stop button stops the work, not the queue: the queued texts come
+    // back as steering, ready to go with the session's next run.
     expect(fake.calls.clearQueue).toBe(1);
+    expect(fake.calls.steer).toEqual(["adjust this turn", "then do this"]);
+    expect(fake.calls.prompt).toEqual([]);
     expect(fake.calls.abort).toBe(1);
+    await expect(service.status(sessionRef("abort-session"))).resolves.toMatchObject({
+      pendingMessageCount: 2,
+      queuedMessages: [{ kind: "steer", text: "adjust this turn" }, { kind: "steer", text: "then do this" }],
+    });
     await service.dispose();
   });
 
-  it("clears prompts queued during compaction when aborting active work", async () => {
+  it("holds prompts queued during compaction across an abort until the user's next prompt", async () => {
+    const hub = new CapturingSessionEventHub();
     const fake = fakeRuntime("abort-compaction-session", { isCompacting: true });
-    const service = new PiSessionService(new CapturingSessionEventHub(), {
+    let resolveRun: (() => void) | undefined;
+    fake.session.prompt = (text: string, options?: { streamingBehavior?: "steer" | "followUp" }) => {
+      fake.calls.prompt.push({ text, options });
+      if (options === undefined) {
+        fake.session.isStreaming = true;
+        return new Promise<void>((resolve) => { resolveRun = resolve; });
+      }
+      return Promise.resolve();
+    };
+    const service = new PiSessionService(hub, {
       agentDir: TEST_AGENT_DIR,
       modelRuntime: testModelRuntime,
       createAgentRuntime: runtimeCreator(fake.runtime),
@@ -400,13 +455,41 @@ describe("PiSessionService prompt, queue, and auth warnings", () => {
       heartbeatIntervalMs: 60_000,
     });
 
-    await service.prompt(sessionRef("abort-compaction-session"), "Do not deliver after abort", "followUp");
+    await service.prompt(sessionRef("abort-compaction-session"), "Queued mid-compaction", "followUp");
     await expect(service.status(sessionRef("abort-compaction-session"))).resolves.toMatchObject({ pendingMessageCount: 1 });
     await service.abort(sessionRef("abort-compaction-session"));
 
+    // The session queue had nothing in it, so the stop only stops the work.
     expect(fake.calls.clearQueue).toBe(1);
+    expect(fake.calls.steer).toEqual([]);
     expect(fake.calls.prompt).toEqual([]);
-    await expect(service.status(sessionRef("abort-compaction-session"))).resolves.toMatchObject({ pendingMessageCount: 0, queuedMessages: [] });
+
+    // Compaction ends, but the post-abort hold keeps the drain from
+    // auto-starting a run with the held prompt.
+    fake.session.isCompacting = false;
+    fake.emit({ type: "compaction_end" });
+    fake.emit({ type: "agent_end" });
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(fake.calls.prompt).toEqual([]);
+    await expect(service.status(sessionRef("abort-compaction-session"))).resolves.toMatchObject({
+      pendingMessageCount: 1,
+      queuedMessages: [{ kind: "followUp", text: "Queued mid-compaction" }],
+    });
+
+    // The user's next prompt lifts the hold; the held prompt rides into that
+    // run with the kind it was queued under.
+    await service.prompt(sessionRef("abort-compaction-session"), "Continue with this");
+    await vi.waitFor(() => {
+      expect(fake.calls.prompt).toEqual([{ text: "Continue with this", options: undefined }]);
+    });
+    fake.emit({ type: "agent_start" });
+    await vi.waitFor(() => {
+      expect(fake.calls.prompt).toEqual([
+        { text: "Continue with this", options: undefined },
+        { text: "Queued mid-compaction", options: { streamingBehavior: "followUp" } },
+      ]);
+    });
+    resolveRun?.();
     await service.dispose();
   });
 
