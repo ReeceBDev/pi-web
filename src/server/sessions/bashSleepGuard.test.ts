@@ -70,14 +70,12 @@ describe("createBashSleepGuardExtension", () => {
     expect(registered.hidden).toBe(true);
   });
 
-  it("blocks a bash sleep and terminates the batch, naming the replacement", () => {
+  it("blocks a bash sleep naming the replacement, without ending the run", () => {
     const { handle } = guard();
-    expect(handle(toolCallEvent("bash", { command: "sleep 45 && journalctl --user -u bridge" }))).toEqual({
-      block: true,
-      terminate: true,
-      // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment -- stringContaining yields `any` against the loosely typed result shape.
-      reason: expect.stringContaining("call the sleep tool"),
-    });
+    const result = handle(toolCallEvent("bash", { command: "sleep 45 && journalctl --user -u bridge" }));
+    expect(result?.block).toBe(true);
+    expect(result?.terminate).toBeUndefined();
+    expect(result?.reason).toEqual(expect.stringContaining("call the sleep tool"));
   });
 
   it("blocks a powershell Start-Sleep", () => {

@@ -99,9 +99,12 @@ export function invokesSleep(command: string): boolean {
 
 /**
  * Inline session extension that blocks bash and powershell tool calls which
- * invoke sleep, steering agents onto the interruptible sleep tool. The
- * terminate hint ends the run after the blocked batch so the agent does not
- * immediately retry inside the same run.
+ * invoke sleep, steering agents onto the interruptible sleep tool. The block
+ * flows back as an ordinary denied tool result naming the replacement, so the
+ * agent reads it and corrects course inside the same run. No terminate hint:
+ * terminating the batch ends the run before the agent can react, and the
+ * session idles until the next user prompt replays the denial (rbowen's
+ * 2026-12-28 stall report).
  */
 export function createBashSleepGuardExtension(): InlineExtension {
   return {
@@ -114,7 +117,7 @@ export function createBashSleepGuardExtension(): InlineExtension {
         if (event.toolName !== "bash" && event.toolName !== "powershell") return;
         const command = typeof event.input.command === "string" ? event.input.command : "";
         if (command === "" || !invokesSleep(command)) return;
-        return { block: true, terminate: true, reason: SLEEP_BOUNCE_REASON };
+        return { block: true, reason: SLEEP_BOUNCE_REASON };
       });
     },
   };
