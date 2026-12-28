@@ -40,22 +40,30 @@ function mergeReplyFollowups(messages: unknown[]): unknown[] {
 
 /**
  * The reply text a reply_to_user call carries. Sessions started before the
- * five-key schema sent it as the single "text" argument; the five-key schema
- * carries summary plus problems, remaining and "things we missed", composed
- * here into the same text the tool writes — empty and "none" lines dropped.
+ * five-key schema sent it as the single "text" argument; the schema since
+ * declares summary plus output, problems, remaining and "things we missed",
+ * composed here into the same text the tool writes — empty and "none" lines
+ * dropped. The schema is advisory, so the body key is not guaranteed: a call
+ * may carry the whole reply in "output" with no summary at all (seen live
+ * 2026-12-28 on session 01a2ba0e, whose reply rendered as nothing), so
+ * "output" is the body fallback and "summary" wins when both carry text.
  */
 function replyTextFromArgs(args: unknown): string | undefined {
   const legacyText = getString(args, "text");
   if (legacyText !== undefined && legacyText.trim() !== "") return legacyText;
   // The reply schema primes every text field with a leading "plaintext " token; strip it for display.
   const stripPrime = (value: string): string => value.replace(/^plaintext\s+/, "");
-  const summary = stripPrime(getString(args, "summary") ?? "").trim();
-  if (summary === "" || summary.toLowerCase() === "none") return undefined;
+  const bodyKey = (key: string): string => {
+    const value = stripPrime(getString(args, key) ?? "").trim();
+    return value === "" || value.toLowerCase() === "none" ? "" : value;
+  };
+  const body = bodyKey("summary") || bodyKey("output");
+  if (body === "") return undefined;
   const section = (header: string, key: string): string[] => {
     const lines = stripPrime(getString(args, key) ?? "").split("\n").map((line) => line.replace(/^[-*\s]+/, "").trim()).filter((line) => line !== "" && line.toLowerCase() !== "none");
     return lines.length > 0 ? ["", `**${header}**`, ...lines.map((line) => `- ${line}`)] : [];
   };
-  return [summary, ...section("Problems:", "problems"), ...section("Remaining:", "remaining"), ...section("Things we missed:", "things we missed")].join("\n");
+  return [body, ...section("Problems:", "problems"), ...section("Remaining:", "remaining"), ...section("Things we missed:", "things we missed")].join("\n");
 }
 
 /** The reply text carried by an assistant message that answered only through reply_to_user, or undefined. */

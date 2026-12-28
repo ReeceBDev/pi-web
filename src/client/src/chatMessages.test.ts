@@ -327,6 +327,33 @@ describe("reply_to_user chat rendering", () => {
     ]);
   });
 
+  it("renders an output-only reply that carries no summary (the vanished-reply case, session 01a2ba0e)", () => {
+    expect(normalizeMessages([
+      { role: "assistant", content: [{ ...replyCall, arguments: { output: "Yes — agents can access more than they should.", problems: "none", remaining: "Authorization is needed before applying the fence.", "things we missed": "none", "target audience": "senior lead architect dev" } }] },
+      replyResult,
+    ])).toEqual([
+      { role: "assistant", parts: [{ type: "text", text: "Yes — agents can access more than they should.\n\n**Remaining:**\n- Authorization is needed before applying the fence." }] },
+    ]);
+  });
+
+  it("prefers the summary over output when both carry text", () => {
+    expect(normalizeMessages([
+      { role: "assistant", content: [{ ...replyCall, arguments: { output: "A long body the schema never asked for.", summary: "Short outcome." } }] },
+      replyResult,
+    ])).toEqual([
+      { role: "assistant", parts: [{ type: "text", text: "Short outcome." }] },
+    ]);
+  });
+
+  it("treats a none summary with an output body as the output body", () => {
+    expect(normalizeMessages([
+      { role: "assistant", content: [{ ...replyCall, arguments: { output: "The actual answer.", summary: "none" } }] },
+      replyResult,
+    ])).toEqual([
+      { role: "assistant", parts: [{ type: "text", text: "The actual answer." }] },
+    ]);
+  });
+
   it("skips a same-message reply that repeats the message's own text", () => {
     expect(normalizeMessages([
       { role: "assistant", content: [{ type: "text", text: "5 + 5 is 10." }, replyCall] },
