@@ -34,6 +34,20 @@ const scanCases: [command: string, expected: boolean][] = [
     ['bash -c "grep sleep /var/log/auth.log"', false],
     ["git commit -m \"sleep tighter\"", false],
     ["ls -la", false],
+    // Shell keywords and groups put the next word in command position.
+    ["for i in 1 2; do sleep 5; done", true],
+    ["if x; then sleep 3; fi", true],
+    ["if x; then y; else sleep 3; fi", true],
+    ["{ sleep 3; }", true],
+    ["bash -lc 'sleep 5'", true],
+    ['echo "$(sleep 5)"', true],
+    ["bash <<'EOF'\nsleep 5\nEOF", true],
+    ["cat <<EOF\ndon't\nEOF\nsleep 5", true],
+    // Quoted operators, comments and heredoc data are not invocations.
+    ['grep "a\\|sleep" file', false],
+    ['grep -E "x|sleep" file', false],
+    ["ls # then; sleep 5", false],
+    ["cat > s.py <<'EOF'\nsleep = 1\nEOF", false],
   ];
 
   it.each(scanCases)("scans %s → %s", (command, expected) => {
@@ -75,12 +89,18 @@ describe("createBashSleepGuardExtension", () => {
     const result = handle(toolCallEvent("bash", { command: "sleep 45 && journalctl --user -u bridge" }));
     expect(result?.block).toBe(true);
     expect(result?.terminate).toBeUndefined();
-    expect(result?.reason).toEqual(expect.stringContaining("call the sleep tool"));
+    expect(result?.reason).toEqual(expect.stringContaining("End your turn"));
   });
 
   it("blocks a powershell Start-Sleep", () => {
     const { handle } = guard();
     expect(handle(toolCallEvent("powershell", { command: "Start-Sleep -Seconds 600" }))?.block).toBe(true);
+  });
+
+  it("blocks a timed browser wait but not a wait for text", () => {
+    const { handle } = guard();
+    expect(handle(toolCallEvent("browser_wait_for", { time: 5 }))?.block).toBe(true);
+    expect(handle(toolCallEvent("browser_wait_for", { text: "Ready" }))).toBeUndefined();
   });
 
   const passCases: { label: string; toolName: string; input: Record<string, unknown> }[] = [
