@@ -336,12 +336,48 @@ describe("reply_to_user chat rendering", () => {
     ]);
   });
 
-  it("prefers the summary over output when both carry text", () => {
+  it("renders the output as its own section when both summary and output carry text (the four lost replies, session 01a2c9e1)", () => {
     expect(normalizeMessages([
       { role: "assistant", content: [{ ...replyCall, arguments: { output: "A long body the schema never asked for.", summary: "Short outcome." } }] },
       replyResult,
     ])).toEqual([
-      { role: "assistant", parts: [{ type: "text", text: "Short outcome." }] },
+      { role: "assistant", parts: [{ type: "text", text: "Short outcome.\n\n**output**\n- A long body the schema never asked for." }] },
+    ]);
+  });
+
+  it("renders a key the schema never declared under its verbatim name", () => {
+    expect(normalizeMessages([
+      { role: "assistant", content: [{ ...replyCall, arguments: { summary: "Done.", notes: "kept for the record" } }] },
+      replyResult,
+    ])).toEqual([
+      { role: "assistant", parts: [{ type: "text", text: "Done.\n\n**notes**\n- kept for the record" }] },
+    ]);
+  });
+
+  it("renders a non-string value as one JSON line", () => {
+    expect(normalizeMessages([
+      { role: "assistant", content: [{ ...replyCall, arguments: { summary: "Done.", counts: 3 } }] },
+      replyResult,
+    ])).toEqual([
+      { role: "assistant", parts: [{ type: "text", text: "Done.\n\n**counts**\n- 3" }] },
+    ]);
+  });
+
+  it("drops a value that is only the bare plaintext prime token", () => {
+    expect(normalizeMessages([
+      { role: "assistant", content: [{ ...replyCall, arguments: { output: "plaintext", summary: "Shipped." } }] },
+      replyResult,
+    ])).toEqual([
+      { role: "assistant", parts: [{ type: "text", text: "Shipped." }] },
+    ]);
+  });
+
+  it("renders the sections even when no body key carries text", () => {
+    expect(normalizeMessages([
+      { role: "assistant", content: [{ ...replyCall, arguments: { summary: "none", remaining: "One item." } }] },
+      replyResult,
+    ])).toEqual([
+      { role: "assistant", parts: [{ type: "text", text: "**Remaining:**\n- One item." }] },
     ]);
   });
 
@@ -448,6 +484,16 @@ describe("reply_to_user chat rendering", () => {
       { ...replyResult, toolCallId: "reply-3" },
     ])).toEqual([
       { role: "assistant", parts: [{ type: "text", text: "Shipped.\n\n**Problems:**\n- gateway cached the old bundle\n\n**Things we missed:**\n- the staging check" }] },
+    ]);
+  });
+
+  it("renders things_we_missed, the post-rename spelling of the missed section", () => {
+    const call = { type: "toolCall", id: "reply-3b", name: "reply_to_user", arguments: { summary: "Shipped.", problems: "none", remaining: "none", things_we_missed: "the staging check", target_audience: "senior lead architect dev" } };
+    expect(normalizeMessages([
+      { role: "assistant", content: [call] },
+      { ...replyResult, toolCallId: "reply-3b" },
+    ])).toEqual([
+      { role: "assistant", parts: [{ type: "text", text: "Shipped.\n\n**Things we missed:**\n- the staging check" }] },
     ]);
   });
 

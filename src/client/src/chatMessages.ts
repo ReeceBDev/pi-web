@@ -39,31 +39,50 @@ function mergeReplyFollowups(messages: unknown[]): unknown[] {
 }
 
 /**
- * The reply text a reply_to_user call carries. Sessions started before the
- * five-key schema sent it as the single "text" argument; the schema since
- * declares summary plus output, problems, remaining and "things we missed",
- * composed here into the same text the tool writes — empty and "none" lines
- * dropped. The schema is advisory, so the body key is not guaranteed: a call
- * may carry the whole reply in "output" with no summary at all (seen live
- * 2026-12-28 on session 01a2ba0e, whose reply rendered as nothing), so
- * "output" is the body fallback and "summary" wins when both carry text.
+ * The reply text a reply_to_user call carries, composed losslessly: every key
+ * the call wrote renders (rbowen 2026-12-31: "anything written anywhere named
+ * anything, even invalid schema, should be plopped in"). The body is the first
+ * non-empty of the legacy single "text" key, the designed "summary" and the
+ * advisory "output" (session 01a2ba0e, 2026-12-28, carried its whole reply in
+ * output); the body candidates that did not win render as sections under their
+ * own names, so a call with both summary and output shows both instead of
+ * dropping the detail (session 01a2c9e1, 2026-12-31, lost four replies that
+ * way). problems/remaining/things_we_missed (either spelling) keep their bold
+ * headers; any other key renders under its verbatim name; a non-string value
+ * renders as one JSON line; target_audience (either spelling) is the one key
+ * never rendered — it is the fixed audience directive the prompt dictates, not
+ * model content. Empty and "none" values are the explicit empty, and a value
+ * that is only the bare "plaintext" prime token is the empty marker too.
  */
 function replyTextFromArgs(args: unknown): string | undefined {
-  const legacyText = getString(args, "text");
-  if (legacyText !== undefined && legacyText.trim() !== "") return legacyText;
-  // The reply schema primes every text field with a leading "plaintext " token; strip it for display.
+  // The reply schema primes every text field with a leading "plaintext " token; strip it for display,
+  // and treat the bare token (the docjay output=plaintext habit) as the explicit empty.
   const stripPrime = (value: string): string => value.replace(/^plaintext\s+/, "");
-  const bodyKey = (key: string): string => {
-    const value = stripPrime(getString(args, key) ?? "").trim();
-    return value === "" || value.toLowerCase() === "none" ? "" : value;
+  const textOf = (value: unknown): string => {
+    if (typeof value !== "string") return "";
+    const text = stripPrime(value).trim();
+    return text === "" || text.toLowerCase() === "none" || text === "plaintext" ? "" : text;
   };
-  const body = bodyKey("summary") || bodyKey("output");
-  if (body === "") return undefined;
-  const section = (header: string, key: string): string[] => {
-    const lines = stripPrime(getString(args, key) ?? "").split("\n").map((line) => line.replace(/^[-*\s]+/, "").trim()).filter((line) => line !== "" && line.toLowerCase() !== "none");
+  const bodySource = (["text", "summary", "output"] as const).find((key) => textOf(getString(args, key)) !== "");
+  const body = bodySource === undefined ? "" : textOf(getString(args, bodySource));
+
+  const section = (header: string, value: unknown): string[] => {
+    const rawValue = typeof value === "string" ? stripPrime(value) : value == null ? "" : JSON.stringify(value);
+    const raw = rawValue.trim() === "plaintext" ? "" : rawValue;
+    const lines = raw.split("\n").map((line) => line.replace(/^[-*\s]+/, "").trim()).filter((line) => line !== "" && line.toLowerCase() !== "none");
     return lines.length > 0 ? ["", `**${header}**`, ...lines.map((line) => `- ${line}`)] : [];
   };
-  return [body, ...section("Problems:", "problems"), ...section("Remaining:", "remaining"), ...section("Things we missed:", "things we missed")].join("\n");
+
+  const HEADERS: Record<string, string> = { problems: "Problems:", remaining: "Remaining:", things_we_missed: "Things we missed:", "things we missed": "Things we missed:" };
+  const neverRender = new Set<string>([...(bodySource === undefined ? [] : [bodySource]), "target_audience", "target audience"]);
+
+  const blocks: string[] = body === "" ? [] : [body];
+  for (const key of Object.keys(isRecord(args) ? args : {})) {
+    if (neverRender.has(key)) continue;
+    blocks.push(...section(HEADERS[key] ?? key, getProperty(args, key)));
+  }
+  const text = blocks.join("\n").replace(/^\n+/, "");
+  return text === "" ? undefined : text;
 }
 
 /** The reply text carried by an assistant message that answered only through reply_to_user, or undefined. */
