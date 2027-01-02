@@ -2,7 +2,7 @@ import { Type } from "typebox";
 import { defineTool } from "@earendil-works/pi-coding-agent";
 
 export interface SessionControlDeps {
-  halt(ref: { id: string; cwd: string }): Promise<void>;
+  halt(ref: { id: string; cwd: string }): Promise<unknown>;
   resume(ref: { id: string; cwd: string }): Promise<void>;
 }
 

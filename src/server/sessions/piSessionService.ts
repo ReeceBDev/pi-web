@@ -3465,13 +3465,14 @@ export class PiSessionService implements SessionRouteService {
    * Stops a working session where it is: its subsessions first, then itself.
    * The queued messages are recorded, because abort discards them. A session
    * that is idle or already halted is left as it is.
+   * True when this call halted the session.
    */
-  async halt(ref: PiSessionRef): Promise<void> {
+  async halt(ref: PiSessionRef): Promise<boolean> {
     const active = this.activeForRef(ref);
-    if (active === undefined) return;
+    if (active === undefined) return false;
     const session = active.runtime.session;
     const sessionId = session.sessionId;
-    if (this.halted.has(sessionId)) return;
+    if (this.halted.has(sessionId)) return false;
 
     const children: string[] = [];
     for (const childId of this.subsessionChildren.get(sessionId) ?? []) {
@@ -3489,10 +3490,11 @@ export class PiSessionService implements SessionRouteService {
       followUp: [...session.getFollowUpMessages(), ...compaction.filter((prompt) => prompt.kind === "followUp").map((prompt) => prompt.text)],
     };
     const working = session.isStreaming || session.isCompacting || queued.steering.length > 0 || queued.followUp.length > 0;
-    if (!working && children.length === 0) return;
+    if (!working && children.length === 0) return false;
 
     this.halted.set(sessionId, { cwd: session.sessionManager.getCwd(), queued, children });
     await this.abort(ref);
+    return true;
   }
 
   /** Continues a halted session and the subsessions halted with it; any other session is left as it is. */

@@ -480,8 +480,8 @@ export function registerSessionRoutes(app: FastifyInstance, sessions: SessionRou
   for (const action of ["halt", "resume"] as const) {
     app.post<{ Params: { sessionId: string }; Body: { cwd?: unknown } | undefined }>(`${prefix}/sessions/:sessionId/${action}`, async (request, reply) => {
       try {
-        await sessions[action](sessionRefFromBody(request.params.sessionId, optionalRecord(request.body)));
-        return { accepted: true };
+        const halted = await sessions[action](sessionRefFromBody(request.params.sessionId, optionalRecord(request.body)));
+        return { accepted: true, halted: halted === true };
       } catch (error) {
         return reply.code(mutationErrorStatus(error)).send({ error: errorMessage(error) });
       }
