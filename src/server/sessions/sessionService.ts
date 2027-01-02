@@ -102,6 +102,8 @@ export interface SessionRouteService {
   navigateTree(ref: SessionRouteRef, request: ClientSessionTreeNavigateRequest): Promise<ClientSessionTreeNavigateResult>;
   forkFromTree(ref: SessionRouteRef, request: ClientSessionTreeForkRequest): Promise<ClientSessionTreeForkResult>;
   abort(ref: SessionRouteRef): Promise<void>;
+  halt(ref: SessionRouteRef): Promise<void>;
+  resume(ref: SessionRouteRef): Promise<void>;
   stop(ref: SessionRouteRef): void | Promise<void>;
   archive(ref: SessionRouteRef): Promise<void>;
   archiveTree(ref: SessionRouteRef): Promise<ClientArchiveSessionsResponse>;

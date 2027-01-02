@@ -91,6 +91,8 @@ import { PendingAskStore, renderAskUserAnswersText, type PendingAskCloseResult, 
 import { PendingExtensionDialogStore, type ExtensionDialogCancelReason } from "./pendingExtensionDialogStore.js";
 import { ExtensionDialogWaiters, effectiveExtensionDialogTimeoutMs, extensionDialogCancelValue } from "./extensionDialogWaiters.js";
 import { DEFAULT_EXTENSION_DIALOGS_TIMEOUT_MS } from "../../config.js";
+import { HaltedSessionStore } from "./haltedSessionStore.js";
+import { createSessionControlToolDefinition, type SessionControlDeps } from "./sessionControlTool.js";
 import { createSpawnSessionToolDefinition, type SpawnSessionInvocation, type SpawnSessionResult } from "./spawnSessionTool.js";
 import { createSubsessionToolDefinitions, type SpawnSubsessionInvocation, type SpawnSubsessionResult, type SubsessionCheckResult, type SubsessionReadQuery, type SubsessionReadResult, type SubsessionStatus, type SubsessionSummary, type SubsessionToolDeps } from "./spawnSubsessionTool.js";
 import { buildTranscriptView } from "./subsessionTranscript.js";
@@ -789,9 +791,11 @@ export function createPiWebCustomToolDefinitions(
   spawn?: SpawnSessionFn,
   subsessions?: SubsessionToolDeps,
   askUser?: AskUserToolDeps,
+  sessionControl?: SessionControlDeps,
 ) {
   return [
     createPiWebEditToolDefinition(cwd),
+    ...(delegationEnabled && sessionControl !== undefined ? [createSessionControlToolDefinition(cwd, sessionControl)] : []),
     ...(delegationEnabled && spawn !== undefined ? [createSpawnSessionToolDefinition(cwd, { spawn })] : []),
     ...(delegationEnabled && subsessions !== undefined ? createSubsessionToolDefinitions(cwd, subsessions) : []),
     // Asking the user is not delegation: the questions land in the session the
@@ -995,6 +999,7 @@ function createDefaultRuntimeFactory(
   subsessions?: SubsessionToolDeps,
   askUser?: AskUserToolDeps,
   appendSystemPromptSections: readonly string[] = [],
+  sessionControl?: SessionControlDeps,
 ): PiWebCreateAgentSessionRuntimeFactory {
   const resourceLoaderOptions = piWebResourceLoaderOptions(appendSystemPromptSections);
   return async ({ cwd, agentDir, sessionManager, sessionStartEvent, initialModel, initialThinkingLevel, delegationToolsEnabled }) => {
@@ -1089,7 +1094,7 @@ function createDefaultRuntimeFactory(
     services.diagnostics.push(...modelOptions.diagnostics);
     const resolvedDelegationToolsEnabled = delegationToolsEnabled
       ?? await sessionAllowsDelegationTools(sessionManager, sessionManagers);
-    const customTools = createPiWebCustomToolDefinitions(cwd, resolvedDelegationToolsEnabled, spawn, subsessions, askUser);
+    const customTools = createPiWebCustomToolDefinitions(cwd, resolvedDelegationToolsEnabled, spawn, subsessions, askUser, sessionControl);
     const result = await createAgentSessionFromServices({
       services,
       sessionManager,
@@ -1306,6 +1311,7 @@ export class PiSessionService implements SessionRouteService {
    * per session — never a global gate.
    */
   private readonly userCancelledQuiet = new Map<string, true>();
+  private readonly halted = new HaltedSessionStore();
   /** Per-session cached wake-spool scan answers, so event churn is not a readdir storm. */
   private readonly wakeParkedCache = new Map<string, { at: number; parked: boolean }>();
 
@@ -1352,6 +1358,7 @@ export class PiSessionService implements SessionRouteService {
       },
       deps.askUserEnabled === true ? { open: (input) => this.openAsk(input) } : undefined,
       deps.appendSystemPromptSections ?? [],
+      { halt: (ref) => this.halt(ref), resume: (ref) => this.resume(ref) },
     );
     this.createAgentRuntime = deps.createAgentRuntime ?? defaultCreateAgentRuntime;
     this.workspaceActivity = deps.workspaceActivity;
@@ -3451,6 +3458,59 @@ export class PiSessionService implements SessionRouteService {
       throw error;
     } finally {
       this.publishStatus(active.runtime.session);
+    }
+  }
+
+  /**
+   * Stops a working session where it is: its subsessions first, then itself.
+   * The queued messages are recorded, because abort discards them. A session
+   * that is idle or already halted is left as it is.
+   */
+  async halt(ref: PiSessionRef): Promise<void> {
+    const active = this.activeForRef(ref);
+    if (active === undefined) return;
+    const session = active.runtime.session;
+    const sessionId = session.sessionId;
+    if (this.halted.has(sessionId)) return;
+
+    const children: string[] = [];
+    for (const childId of this.subsessionChildren.get(sessionId) ?? []) {
+      const child = this.active.get(childId);
+      if (child === undefined) continue;
+      // A halted child must not wake its halted parent with a completion notice.
+      this.subsessionNotifyArmed.set(childId, false);
+      await this.halt({ id: childId, cwd: child.runtime.session.sessionManager.getCwd() });
+      if (this.halted.has(childId)) children.push(childId);
+    }
+
+    const compaction = this.compactionPromptQueues.get(sessionId) ?? [];
+    const queued = {
+      steering: [...session.getSteeringMessages(), ...compaction.filter((prompt) => prompt.kind === "steer").map((prompt) => prompt.text)],
+      followUp: [...session.getFollowUpMessages(), ...compaction.filter((prompt) => prompt.kind === "followUp").map((prompt) => prompt.text)],
+    };
+    const working = session.isStreaming || session.isCompacting || queued.steering.length > 0 || queued.followUp.length > 0;
+    if (!working && children.length === 0) return;
+
+    this.halted.set(sessionId, { cwd: session.sessionManager.getCwd(), queued, children });
+    await this.abort(ref);
+  }
+
+  /** Continues a halted session and the subsessions halted with it; any other session is left as it is. */
+  async resume(ref: PiSessionRef): Promise<void> {
+    const record = this.halted.get(ref.id);
+    if (record === undefined) return;
+    const parent = { id: ref.id, cwd: record.cwd };
+
+    await this.prompt(parent, "This session was halted and is now resumed. A command that was running at that moment was cut off: check its effect before you continue.");
+    for (const text of record.queued.steering) await this.prompt(parent, text, "steer");
+    for (const text of record.queued.followUp) await this.prompt(parent, text, "followUp");
+    this.halted.delete(ref.id);
+
+    for (const childId of record.children) {
+      const child = this.halted.get(childId);
+      if (child === undefined) continue;
+      this.subsessionNotifyArmed.set(childId, true);
+      await this.resume({ id: childId, cwd: child.cwd });
     }
   }
 
